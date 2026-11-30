@@ -10,7 +10,7 @@ const MAX_READ_CHARS = 100_000;
 const directoryArg = (what: string) =>
   z.string().default("/").describe(`${what}, relative to the server root, such as "plugins". Defaults to "/".`);
 
-export function registerFileTools({ server, client }: ToolContext) {
+export function registerFileTools({ server, client }: ToolContext, { localFiles }: { localFiles: boolean }) {
   server.registerTool(
     "list_files",
     {
@@ -186,7 +186,8 @@ export function registerFileTools({ server, client }: ToolContext) {
     },
   );
 
-  server.registerTool(
+  // Reads any file this process can, so only local (stdio) clients get it.
+  if (localFiles) server.registerTool(
     "upload_local_file",
     {
       title: "Upload a file from this computer",

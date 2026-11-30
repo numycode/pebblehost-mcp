@@ -1,3 +1,4 @@
+import { BlockList, isIP } from "node:net";
 import WebSocket from "ws";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
@@ -135,7 +136,7 @@ export class PebbleHostClient {
   async listFiles(server: string, directory: string): Promise<FileEntry[]> {
     const { data } = await this.request<{ data: Array<{ attributes: FileAttributes }> }>(
       "GET",
-      this.filesPath(server, "list", { directory }),
+      this.filesPath(server, "list", { directory: safePath(directory) }),
     );
     return data.map(({ attributes: a }) => ({
       name: a.name,
@@ -147,7 +148,7 @@ export class PebbleHostClient {
 
   /** Reads a text file. Throws on binary files, which the API returns as raw bytes. */
   async readFile(server: string, path: string): Promise<string> {
-    const content = await this.send("GET", this.filesPath(server, "contents", { file: path }));
+    const content = await this.send("GET", this.filesPath(server, "contents", { file: safePath(path) }));
     if (content.includes("\u0000")) {
       throw new Error(`${path} is a binary file; only text files can be read.`);
     }
@@ -156,7 +157,7 @@ export class PebbleHostClient {
 
   /** Creates the file or replaces its whole content. */
   async writeFile(server: string, path: string, content: string): Promise<void> {
-    await this.send("POST", this.filesPath(server, "write", { file: path }), undefined, content);
+    await this.send("POST", this.filesPath(server, "write", { file: safePath(path) }), undefined, content);
   }
 
   /** Replaces oldText with newText, refusing ambiguous or missing matches so a wrong edit is never written. */
@@ -199,9 +200,13 @@ export class PebbleHostClient {
 
   /** Has the server download a file from a URL, waiting until the download finishes. */
   async pullFile(server: string, url: string, directory: string, filename?: string): Promise<void> {
+    checkPullUrl(url);
+    if (filename !== undefined && (/[\\/]/.test(filename) || filename === ".." || filename === ".")) {
+      throw new Error("filename must be a plain file name without folders.");
+    }
     await this.request("POST", this.filesPath(server, "pull"), {
       url,
-      root: directory,
+      root: safePath(directory),
       ...(filename ? { filename } : { use_header: true }),
       foreground: true,
     });
@@ -234,6 +239,7 @@ export class PebbleHostClient {
     const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "upload"));
     const url = new URL(attributes.url);
     url.searchParams.set("directory", `/${relative(directory)}`);
+    safePath(name);
     const form = new FormData();
     form.append("files", new Blob([bytes]), name);
     const res = await fetch(url, { method: "POST", body: form, headers: { "User-Agent": USER_AGENT } });
@@ -243,7 +249,7 @@ export class PebbleHostClient {
   async fileDownloadUrl(server: string, path: string): Promise<string> {
     const { attributes } = await this.request<{ attributes: { url: string } }>(
       "GET",
-      this.filesPath(server, "download", { file_path: path }),
+      this.filesPath(server, "download", { file_path: safePath(path) }),
     );
     return attributes.url;
   }
@@ -595,9 +601,59 @@ export interface ScheduleAttributes {
   relationships?: { tasks?: { data?: Array<{ attributes: Record<string, unknown> }> } };
 }
 
+/**
+ * Refuses paths with ".." segments or NUL bytes. The panel should confine paths to the server's
+ * root itself; this keeps a path from climbing out even if it doesn't.
+ */
+function safePath(path: string): string {
+  if (path.includes("\0") || path.split(/[\\/]/).includes("..")) {
+    throw new Error(`Invalid path "${path}": ".." segments are not allowed. Use a path from the server root.`);
+  }
+  return path;
+}
+
 /** Paths are relative to the server's root directory; a leading slash is accepted. */
 function relative(path: string): string {
-  return path.replace(/^\/+/, "");
+  return safePath(path).replace(/^\/+/, "");
+}
+
+// Addresses the node should never be asked to fetch: loopback, private, link-local (cloud metadata), and similar.
+const PRIVATE_ADDRESSES = new BlockList();
+for (const [net, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
+  ["172.16.0.0", 12], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
+] as const) PRIVATE_ADDRESSES.addSubnet(net, prefix, "ipv4");
+for (const [net, prefix] of [["::", 127], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) {
+  PRIVATE_ADDRESSES.addSubnet(net, prefix, "ipv6");
+}
+
+/**
+ * upload_file_from_url makes PebbleHost's node fetch the URL, so only public http(s) URLs are passed on.
+ * This catches IP literals and local names; a public DNS name that resolves to a private address is
+ * the node's to refuse.
+ */
+function checkPullUrl(raw: string) {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${raw} is not a valid URL.`);
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Only http and https URLs can be downloaded.");
+  if (url.username || url.password) throw new Error("URLs with credentials are not allowed.");
+  // URL has already normalized IPv4 forms such as 0x7f.1 or 2130706433 to dotted decimal.
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  const family = isIP(host);
+  // IPv4-mapped IPv6 (::ffff:10.0.0.1, which URL writes as ::ffff:a00:1) is checked as IPv4.
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  const mappedV4 = mapped && [mapped[1], mapped[2]].flatMap((h) => [parseInt(h, 16) >> 8, parseInt(h, 16) & 255]).join(".");
+  const blocked =
+    family === 0
+      ? !host.includes(".") || /\.(localhost|local|internal|home\.arpa)$/.test(host)
+      : mappedV4
+        ? PRIVATE_ADDRESSES.check(mappedV4, "ipv4")
+        : PRIVATE_ADDRESSES.check(host, family === 4 ? "ipv4" : "ipv6");
+  if (blocked) throw new Error(`Refusing to download from ${url.hostname}: only public internet addresses are allowed.`);
 }
 
 /** Splits "plugins/x.zip" into { dir: "plugins", name: "x.zip" }; a file at the root has dir "". */

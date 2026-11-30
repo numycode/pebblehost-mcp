@@ -35,8 +35,8 @@ For older output, or when the server is offline, use `read_file` on `logs/latest
 | `read_file` | Returns a text file (configs, logs); `tail_lines` reads the end of long logs. Output is cut at 100,000 characters. |
 | `write_file` | **Destructive** (replaces the whole file). Creates or overwrites a text file. |
 | `edit_file` | Replaces exact text in a file. Writes nothing if the text is missing, or appears more than once without `replace_all`. |
-| `upload_file_from_url` | Has the server download a URL into a folder, such as a plugin jar into `plugins/`. |
-| `upload_local_file` | Uploads a file from the computer running this MCP server. |
+| `upload_file_from_url` | Has the server download a public http(s) URL into a folder, such as a plugin jar into `plugins/`. Loopback, private, and link-local addresses are refused. |
+| `upload_local_file` | Uploads a file from the computer running this MCP server. Stdio only: the HTTP transport leaves it out, so a remote client can't read the server's files or environment. |
 | `get_file_download_link` | One-time browser download link for a file. |
 | `create_folder` | Creates a directory. |
 | `move_file` | Renames or moves a file or folder. |
@@ -166,6 +166,8 @@ The server is its own OAuth 2.1 authorization server, built for one owner:
 - **One pre-configured client.** You choose a client ID and secret and enter both in claude.ai under "Use your own OAuth client". Dynamic client registration is off and public clients (no secret) are refused, so nobody else can register a client.
 - **Owner password.** When you click Connect in claude.ai, the server shows a sign-in page that asks for `MCP_OWNER_PASSWORD`. Only then does it issue an authorization code (S256 PKCE required, single use, 5 minutes) to `https://claude.ai/api/mcp/auth_callback`.
 - **Tokens.** Access tokens last 1 hour and refresh tokens 30 days. They are HMAC-signed and bound to this server's `/mcp` URL, so they survive restarts. Changing the client secret or the owner password revokes every token.
+- **Refresh tokens rotate.** Each works once; presenting a used one revokes every token from that sign-in, so a stolen refresh token stops working as soon as either party uses it again. The record of used refresh tokens is kept in memory, so it is lost on restart.
+- **Password guessing is limited** to 10 attempts per address per 15 minutes, and 30 failed attempts per hour from all addresses together. While someone is guessing, that cap can also hold you off for up to an hour.
 - **Every `/mcp` request needs a valid access token.** Without one the server answers `401` with a `WWW-Authenticate` header pointing at its OAuth metadata, which is how Claude starts sign-in.
 
 ### HTTP configuration
@@ -216,6 +218,7 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
    ```sh
    docker network create mcp
    docker run -d --name pebblehost-mcp --network mcp --restart unless-stopped \
+     --read-only --cap-drop ALL --security-opt no-new-privileges \
      --env-file ~/.config/pebblehost-mcp/env pebblehost-mcp
    docker run -d --name cloudflared --network mcp --restart unless-stopped \
      cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <tunnel-token>

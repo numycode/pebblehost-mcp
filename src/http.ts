@@ -3,8 +3,10 @@
 // Claude signs in with one pre-configured confidential OAuth client (MCP_OAUTH_CLIENT_ID and
 // MCP_OAUTH_CLIENT_SECRET, entered in claude.ai as "Use your own OAuth client"). There is no
 // dynamic client registration. The authorization page asks for the owner password
-// (MCP_OWNER_PASSWORD) before it issues a code. Tokens are HMAC-signed and stateless, so they
-// survive restarts; changing the client secret or the owner password revokes all of them.
+// (MCP_OWNER_PASSWORD) before it issues a code. Tokens are HMAC-signed, so they survive restarts;
+// changing the client secret or the owner password revokes all of them. Refresh tokens rotate: each
+// works once, and reusing one revokes every token descended from the same sign-in. That reuse
+// record is kept in memory, so it does not survive a restart.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -94,9 +96,10 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest();
 /** Constant-time string comparison. */
 const safeEqual = (a: string, b: string) => timingSafeEqual(sha256(a), sha256(b));
 
+// fam identifies one sign-in: every access and refresh token rotated from the same authorization code.
 type Signed =
-  | { typ: "access"; cid: string; res: string; scp: string[]; exp: number }
-  | { typ: "refresh"; cid: string; res: string; scp: string[]; exp: number }
+  | { typ: "access"; cid: string; res: string; scp: string[]; fam: string; exp: number }
+  | { typ: "refresh"; cid: string; res: string; scp: string[]; fam: string; jti: string; exp: number }
   | {
       typ: "login";
       redirectUri: string;
@@ -116,11 +119,26 @@ interface PendingCode {
 }
 
 const now = () => Math.floor(Date.now() / 1000);
+const randomId = () => randomBytes(32).toString("base64url");
+// RFC 7636: 43 to 128 characters from the unreserved set.
+const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
+
+/** Deletes the entries of a map of expiry times (seconds) that have passed. */
+function prune<K>(map: Map<K, { expiresAt: number }>) {
+  const t = now();
+  for (const [key, value] of map) if (value.expiresAt < t) map.delete(key);
+}
 
 export class OwnerOAuthProvider implements OAuthServerProvider {
   private readonly key: Buffer;
   private readonly client: OAuthClientInformationFull;
   private readonly codes = new Map<string, PendingCode>();
+  /** Refresh tokens already exchanged, by jti. */
+  private readonly usedRefreshTokens = new Map<string, { expiresAt: number }>();
+  /** Sign-ins whose tokens are revoked because one of their refresh tokens was reused. */
+  private readonly revokedFamilies = new Map<string, { expiresAt: number }>();
+  /** The token endpoint passes the code_verifier here, so a code is spent even when the verifier is wrong. */
+  readonly skipLocalPkceValidation = true;
 
   constructor(private readonly config: HttpConfig) {
     this.key = createHmac("sha256", config.clientSecret).update(`pebblehost-mcp tokens\0${config.ownerPassword}`).digest();
@@ -168,13 +186,13 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private issueTokens(scopes: string[]): OAuthTokens {
-    const base = { cid: this.config.clientId, res: this.config.mcpUrl.href, scp: scopes } as const;
+  private issueTokens(scopes: string[], fam: string): OAuthTokens {
+    const base = { cid: this.config.clientId, res: this.config.mcpUrl.href, scp: scopes, fam } as const;
     return {
       access_token: this.sign({ typ: "access", ...base, exp: now() + ACCESS_TOKEN_SECONDS }),
       token_type: "Bearer",
       expires_in: ACCESS_TOKEN_SECONDS,
-      refresh_token: this.sign({ typ: "refresh", ...base, exp: now() + REFRESH_TOKEN_SECONDS }),
+      refresh_token: this.sign({ typ: "refresh", ...base, jti: randomId(), exp: now() + REFRESH_TOKEN_SECONDS }),
       ...(scopes.length ? { scope: scopes.join(" ") } : {}),
     };
   }
@@ -191,7 +209,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       res: this.config.mcpUrl.href,
       exp: now() + LOGIN_PAGE_SECONDS,
     });
-    res.status(200).type("html").send(loginPage(login, new URL(params.redirectUri).host));
+    sendLoginPage(res, 200, login, new URL(params.redirectUri).host);
   }
 
   /** Handles the sign-in form: checks the owner password and redirects back to Claude with a code. */
@@ -213,10 +231,11 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       return;
     }
     if (!password || !safeEqual(password, this.config.ownerPassword)) {
-      res.status(401).type("html").send(loginPage(login!, back.host, "Wrong password."));
+      sendLoginPage(res, 401, login!, back.host, "Wrong password.");
       return;
     }
-    const code = randomBytes(32).toString("base64url");
+    const code = randomId();
+    prune(this.codes);
     this.codes.set(code, {
       challenge: request.codeChallenge,
       redirectUri: request.redirectUri,
@@ -244,17 +263,21 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   async exchangeAuthorizationCode(
     _client: OAuthClientInformationFull,
     code: string,
-    _codeVerifier?: string,
+    codeVerifier?: string,
     redirectUri?: string,
     resource?: URL,
   ): Promise<OAuthTokens> {
     const entry = this.pendingCode(code);
-    this.codes.delete(code); // Codes are single-use.
+    this.codes.delete(code); // Codes are single-use, including after a failed attempt.
+    const computed = codeVerifier && CODE_VERIFIER.test(codeVerifier) ? b64url(sha256(codeVerifier)) : "";
+    if (!computed || !safeEqual(computed, entry.challenge)) {
+      throw new InvalidGrantError("code_verifier does not match the challenge.");
+    }
     if (redirectUri !== undefined && redirectUri !== entry.redirectUri) {
       throw new InvalidGrantError("redirect_uri does not match the authorization request.");
     }
     this.checkResource(resource);
-    return this.issueTokens(entry.scopes);
+    return this.issueTokens(entry.scopes, randomId());
   }
 
   async exchangeRefreshToken(
@@ -264,33 +287,55 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     resource?: URL,
   ): Promise<OAuthTokens> {
     const payload = this.verify(refreshToken, "refresh");
-    if (!payload || payload.cid !== this.config.clientId) throw new InvalidGrantError("Invalid or expired refresh token.");
+    if (!payload || payload.cid !== this.config.clientId || this.revokedFamilies.has(payload.fam)) {
+      throw new InvalidGrantError("Invalid or expired refresh token.");
+    }
+    if (this.usedRefreshTokens.has(payload.jti)) {
+      // A refresh token was used twice, so it may have been stolen: revoke the whole sign-in.
+      this.revokedFamilies.set(payload.fam, { expiresAt: now() + REFRESH_TOKEN_SECONDS });
+      throw new InvalidGrantError("Invalid or expired refresh token.");
+    }
     this.checkResource(resource);
-    return this.issueTokens(payload.scp);
+    prune(this.usedRefreshTokens);
+    prune(this.revokedFamilies);
+    this.usedRefreshTokens.set(payload.jti, { expiresAt: payload.exp });
+    return this.issueTokens(payload.scp, payload.fam);
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const payload = this.verify(token, "access");
-    if (!payload || payload.cid !== this.config.clientId) throw new InvalidTokenError("Invalid or expired access token.");
+    if (!payload || payload.cid !== this.config.clientId || this.revokedFamilies.has(payload.fam)) {
+      throw new InvalidTokenError("Invalid or expired access token.");
+    }
     return { token, clientId: payload.cid, scopes: payload.scp, expiresAt: payload.exp, resource: new URL(payload.res) };
   }
 }
 
 /**
- * The SDK's token endpoint reads client credentials only from the form body (client_secret_post).
- * This also accepts them as HTTP Basic auth (client_secret_basic), the OAuth default.
+ * Prepares client authentication for the SDK's token endpoint, which reads credentials only from
+ * the form body (client_secret_post). This also accepts them as HTTP Basic auth
+ * (client_secret_basic), the OAuth default. The SDK compares secrets with !==, so this compares
+ * them in constant time first and blanks a wrong one, which the SDK then rejects as invalid_client.
  */
-function basicClientAuth(req: Request, _res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  if (header?.toLowerCase().startsWith("basic ") && req.body && !req.body.client_secret) {
-    const decoded = Buffer.from(header.slice(6), "base64").toString();
-    const colon = decoded.indexOf(":");
-    if (colon > 0) {
-      req.body.client_id ??= decodeURIComponent(decoded.slice(0, colon));
-      req.body.client_secret = decodeURIComponent(decoded.slice(colon + 1));
+function clientAuth(clientSecret: string) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    const body = (req.body ??= {}) as Record<string, unknown>;
+    const header = req.headers.authorization;
+    if (header?.toLowerCase().startsWith("basic ") && !body.client_secret) {
+      const decoded = Buffer.from(header.slice(6), "base64").toString();
+      const colon = decoded.indexOf(":");
+      if (colon > 0) {
+        try {
+          body.client_id ??= decodeURIComponent(decoded.slice(0, colon));
+          body.client_secret = decodeURIComponent(decoded.slice(colon + 1));
+        } catch {
+          body.client_secret = "";
+        }
+      }
     }
-  }
-  next();
+    if (typeof body.client_secret === "string" && !safeEqual(body.client_secret, clientSecret)) body.client_secret = "";
+    next();
+  };
 }
 
 export function createHttpApp(config: HttpConfig, client: PebbleHostClient): express.Express {
@@ -309,7 +354,7 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
   app.get("/.well-known/oauth-authorization-server", (_req, res) => {
     res.json(metadata);
   });
-  app.use("/token", express.urlencoded({ extended: false }), basicClientAuth);
+  app.use("/token", express.urlencoded({ extended: false }), clientAuth(config.clientSecret));
   app.use(
     mcpAuthRouter({
       provider,
@@ -322,6 +367,16 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
   app.post(
     "/oauth/approve",
     rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }),
+    // Also cap failed sign-ins from all addresses together, so many IPs can't guess in parallel.
+    // During an attack this can lock the owner out for up to an hour.
+    rateLimit({
+      windowMs: 60 * 60 * 1000,
+      limit: 30,
+      keyGenerator: () => "all",
+      skipSuccessfulRequests: true,
+      standardHeaders: true,
+      legacyHeaders: false,
+    }),
     express.urlencoded({ extended: false }),
     (req, res) => provider.approve(req, res),
   );
@@ -346,7 +401,8 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
       return;
     }
     // A fresh server and transport per request keeps no state between requests or restarts.
-    const server = createMcpServer(client);
+    // No local file access: the container's files include /proc/self/environ, which holds every secret.
+    const server = createMcpServer(client, { localFiles: false });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();
@@ -356,14 +412,31 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
     await transport.handleRequest(req, res, req.body);
   });
 
+  // Generic errors only: Express's default handler shows stack traces unless NODE_ENV=production.
+  app.use((err: { status?: number; message?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error(err);
+    res.status(status).json({ error: status === 500 ? "Internal server error." : "Bad request." });
+  });
+
   return app;
 }
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-function loginPage(login: string, redirectHost: string, error?: string): string {
-  return `<!doctype html>
+function sendLoginPage(res: Response, status: number, login: string, redirectHost: string, error?: string) {
+  res
+    .status(status)
+    .set({
+      "Cache-Control": "no-store",
+      // No framing, so the page can't be clickjacked; no scripts or outside resources.
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+    })
+    .type("html")
+    .send(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>Connect PebbleHost MCP</title>
 <style>
@@ -381,5 +454,5 @@ ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
 <label for="password">Owner password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" autofocus>
 <div class="row"><button name="action" value="approve">Approve</button><button name="action" value="deny">Deny</button></div>
-</form></main></body></html>`;
+</form></main></body></html>`);
 }

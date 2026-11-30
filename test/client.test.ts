@@ -57,7 +57,7 @@ const http = createServer(async (req, res) => {
     return json(204);
   }
   const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
-  if (["files/upload", "files/compress", "files/extract"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
+  if (["files/upload", "files/compress", "files/extract", "files/pull"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
     const raw = req.method === "GET" ? "" : await body(req);
     calls.push({ method: req.method ?? "", path: rest, body: raw ? JSON.parse(raw) : undefined });
     if (rest === "files/upload") return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/upload?token=signed` } });
@@ -235,4 +235,32 @@ test("a new schedule gets its steps in order", async () => {
       ["schedules/78/tasks", 2, "restart", 60],
     ],
   );
+});
+
+test("paths with .. segments and downloads from private addresses never reach the panel", async () => {
+  calls.length = 0;
+  const writesBefore = writes.length;
+  await assert.rejects(client.readFile("5f1680e2", "../../etc/passwd"), /"\.\." segments/);
+  await assert.rejects(client.writeFile("5f1680e2", "plugins/../../x", "x"), /"\.\." segments/);
+  await assert.rejects(client.extractArchive("5f1680e2", "..\\pack.zip"), /"\.\." segments/);
+  await assert.rejects(client.deleteFiles("5f1680e2", ["ok.txt", "a/.."], false), /"\.\." segments/);
+  for (const url of [
+    "http://127.0.0.1:8080/",
+    "http://2130706433/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://192.168.1.1/",
+    "http://[fd00::1]/",
+    "http://localhost/",
+    "http://metadata.google.internal/",
+    "file:///etc/passwd",
+  ]) {
+    await assert.rejects(client.pullFile("5f1680e2", url, "plugins"), /only public|Only http/, url);
+  }
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/a.jar", "plugins", "../a.jar"), /plain file name/);
+  assert.equal(calls.length, 0);
+  assert.equal(writes.length, writesBefore);
+
+  await client.pullFile("5f1680e2", "https://example.com/a.jar", "plugins");
+  assert.equal(calls.at(-1)?.body.url, "https://example.com/a.jar");
 });

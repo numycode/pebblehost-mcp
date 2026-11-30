@@ -8,11 +8,16 @@ import { registerSettingsTools } from "./tools/settings.js";
 
 export const VERSION = "0.3.0";
 
+export interface McpServerOptions {
+  /** Register upload_local_file, which reads files on this machine. Off for remote (HTTP) clients. */
+  localFiles?: boolean;
+}
+
 /** Builds an MCP server with every PebbleHost tool registered. */
-export function createMcpServer(client: PebbleHostClient): McpServer {
+export function createMcpServer(client: PebbleHostClient, { localFiles = true }: McpServerOptions = {}): McpServer {
   const context = { server: new McpServer({ name: "pebblehost", version: VERSION }), client };
   registerServerTools(context);
-  registerFileTools(context);
+  registerFileTools(context, { localFiles });
   registerBackupTools(context);
   registerSettingsTools(context);
   registerScheduleTools(context);
