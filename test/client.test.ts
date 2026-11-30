@@ -187,14 +187,16 @@ test("tools are limited to the configured server unless all servers are allowed"
 });
 
 test("a local file uploads as multipart to the signed URL, into the requested folder", async () => {
-  await client.uploadFile("5f1680e2", "LuckPerms.jar", new TextEncoder().encode("jar-bytes"), "plugins");
+  const jars = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true });
+  await jars.uploadFile("5f1680e2", "LuckPerms.jar", new TextEncoder().encode("jar-bytes"), "plugins");
   assert.deepEqual(uploads.at(-1), { directory: "/plugins", name: "LuckPerms.jar", content: "jar-bytes" });
 });
 
 test("archives are created relative to their own folder", async () => {
   calls.length = 0;
-  await client.compressFiles("5f1680e2", ["plugins/LuckPerms", "/plugins/ViaVersion.jar"]);
-  assert.deepEqual(calls.map((c) => c.body), [{ root: "/plugins", files: ["LuckPerms", "ViaVersion.jar"] }]);
+  const archives = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true });
+  await archives.compressFiles("5f1680e2", ["world", "/server.properties"]);
+  assert.deepEqual(calls.map((c) => c.body), [{ root: "/", files: ["world", "server.properties"] }]);
   await assert.rejects(client.compressFiles("5f1680e2", ["plugins/a.jar", "config/b.yml"]), /same folder/);
 });
 
@@ -241,7 +243,7 @@ test("paths with .. segments and downloads from private addresses never reach th
   const writesBefore = writes.length;
   await assert.rejects(client.readFile("5f1680e2", "../../etc/passwd"), /"\.\." segments/);
   await assert.rejects(client.writeFile("5f1680e2", "plugins/../../x", "x"), /"\.\." segments/);
-  await assert.rejects(client.renameFile("5f1680e2", "..\\pack.zip", "pack.zip"), /"\.\." segments/);
+  await assert.rejects(client.renameFile("5f1680e2", "..\\pack.yml", "pack.yml"), /"\.\." segments/);
   await assert.rejects(client.deleteFiles("5f1680e2", ["ok.txt", "a/.."], false), /"\.\." segments/);
   for (const url of [
     "http://127.0.0.1:8080/",
@@ -258,16 +260,16 @@ test("paths with .. segments and downloads from private addresses never reach th
     "http://metadata.google.internal/",
     "file:///etc/passwd",
   ]) {
-    await assert.rejects(client.pullFile("5f1680e2", url, "plugins"), /only public|Only http/, url);
+    await assert.rejects(client.pullFile("5f1680e2", url, "plugins", "config.yml"), /only public|Only http/, url);
   }
   await assert.rejects(client.pullFile("5f1680e2", "https://example.com/a.jar", "plugins", "../a.jar"), /plain file name/);
   assert.equal(calls.length, 0);
   assert.equal(writes.length, writesBefore);
 
-  await client.pullFile("5f1680e2", "https://example.com/a.jar", "plugins");
-  assert.equal(calls.at(-1)?.body.url, "https://example.com/a.jar");
-  await client.pullFile("5f1680e2", "http://[2606:4700::1111]/a.jar", "plugins");
-  assert.equal(calls.at(-1)?.body.url, "http://[2606:4700::1111]/a.jar", "public IPv6 is allowed");
+  await client.pullFile("5f1680e2", "https://example.com/a.yml", "plugins", "a.yml");
+  assert.equal(calls.at(-1)?.body.url, "https://example.com/a.yml");
+  await client.pullFile("5f1680e2", "http://[2606:4700::1111]/a.yml", "plugins", "a.yml");
+  assert.equal(calls.at(-1)?.body.url, "http://[2606:4700::1111]/a.yml", "public IPv6 is allowed");
 });
 
 test("file changes that could grant ranks or op are refused before reaching the panel", async () => {
@@ -283,8 +285,7 @@ test("file changes that could grant ranks or op are refused before reaching the 
   await assert.rejects(client.restoreFiles("5f1680e2", ["permissions.yml"]), /Refused/);
   await assert.rejects(client.createFolder("5f1680e2", "world/datapacks"), /Refused/);
   await assert.rejects(client.pullFile("5f1680e2", "https://example.com/ops.json", "/", "ops.json"), /Refused/);
-  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/x.jar", "plugins/LuckPerms"), /Refused/);
-  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/download", "/"), /Give a filename/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/x.yml", "plugins/LuckPerms", "x.yml"), /Refused/);
   await assert.rejects(client.uploadFile("5f1680e2", "ops.json", new Uint8Array(1), "/"), /Refused/);
   await assert.rejects(
     client.createSchedule(
@@ -334,4 +335,88 @@ test("no tool can send a raw console command, and the lp_* tools send only the c
   assert.match((check.content as Array<{ text: string }>)[0].text, /No console output came back[\s\S]*builder has worldedit\.wand set to true/);
   silent = false;
   await mcp.close();
+});
+
+test("no file tool creates archives or executable code, and plugins/ takes only config files", async () => {
+  calls.length = 0;
+  const writesBefore = writes.length;
+  const refusedNames = [
+    "x.jar", "X.JAR", "x.jar.", "x.jar ", "x.Jar...", "x.zip", "x.tar", "x.tar.gz", "x.tgz", "x.tar.XZ.", "x.txz", "x.tar.bz2",
+    "x.tbz2", "x.tar.zst", "x.gz", "x.xz", "x.bz2", "x.zst", "x.7z", "x.rar", "x.war", "x.ear", "x.sh", "x.bash", "x.py",
+    "x.js", "x.mjs", "x.cjs", "x.bat", "x.cmd", "x.ps1", "x.exe", "x.so", "x.class", ".sh", "x.jar.yml", "x%2Ejar",
+    "x.jar%2E", "x%252Ejar",
+  ];
+  for (const name of refusedNames) {
+    for (const dir of ["", "world/", "plugins/"]) {
+      await assert.rejects(client.writeFile("5f1680e2", `${dir}${name}`, "x"), /Refused/, `${dir}${name}`);
+    }
+    await assert.rejects(client.editFile("5f1680e2", name, "a", "b"), /Refused/, name);
+    await assert.rejects(client.renameFile("5f1680e2", "notes.txt", `scripts/${name}`), /Refused/, name);
+    await assert.rejects(client.restoreFiles("5f1680e2", [name]), /Refused/, name);
+    await assert.rejects(client.pullFile("5f1680e2", "https://example.com/f", "/", name), /Refused/, name);
+    await assert.rejects(client.uploadFile("5f1680e2", name, new Uint8Array(1), "uploads"), /Refused/, name);
+    await assert.rejects(client.createFolder("5f1680e2", `world/${name}`), /Refused/, name);
+  }
+  // NUL and other control characters, raw or percent-encoded, are refused outright.
+  await assert.rejects(client.writeFile("5f1680e2", "x.jar%00.yml", "x"), /control characters/);
+  await assert.rejects(client.renameFile("5f1680e2", "a.yml", "plugins/x.jar\n.yml"), /control characters/);
+
+  // In plugins/, only config files; the plugins folder itself can't be replaced.
+  for (const path of ["plugins/notes.txt", "plugins/Foo/data", "plugins/Foo/script.sk", "plugins/x.yml.bak", "plugins/Foo/x.db"]) {
+    await assert.rejects(client.writeFile("5f1680e2", path, "x"), /only config files/, path);
+  }
+  await assert.rejects(client.renameFile("5f1680e2", "jars", "plugins"), /plugins folder itself/);
+  await assert.rejects(client.renameFile("5f1680e2", "jars", "plugins/Foo"), /only config files/);
+  await assert.rejects(client.restoreFiles("5f1680e2", ["plugins/Foo"]), /only config files/);
+
+  // Without the opt-in, plugin jars and archives are refused; compress_files is off.
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/v.jar", "plugins", "ViaVersion.jar"), /Refused/);
+  await assert.rejects(client.uploadFile("5f1680e2", "ViaVersion.jar", new Uint8Array(1), "plugins"), /Refused/);
+  await assert.rejects(client.compressFiles("5f1680e2", ["world"]), /PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES/);
+  assert.equal(calls.length, 0);
+  assert.equal(writes.length, writesBefore);
+
+  // Config files and ordinary files still work.
+  for (const path of ["plugins/Essentials/config.yml", "plugins/x.YAML", "plugins/a/b.json", "plugins/p.properties", "plugins/c.conf", "plugins/d.toml", "notes.txt", "world/readme.md"]) {
+    await client.writeFile("5f1680e2", path, "ok");
+    assert.equal(files.get(path), "ok", path);
+  }
+});
+
+test("with PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES, only NAME.jar directly in plugins/ and archives outside plugins/ are allowed", async () => {
+  const jars = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true });
+  calls.length = 0;
+  await jars.pullFile("5f1680e2", "https://example.com/v.jar", "plugins", "ViaVersion.jar");
+  assert.equal(calls.at(-1)?.body.filename, "ViaVersion.jar");
+  for (const [dir, name] of [["plugins/update", "x.jar"], ["/", "x.jar"], ["plugins", "x.tar.jar"], ["plugins", "x.jar.zip"], ["plugins", "x.zip"], ["plugins", "x.sh"]]) {
+    await assert.rejects(jars.pullFile("5f1680e2", "https://example.com/f", dir, name), /Refused/, `${dir}/${name}`);
+  }
+  await assert.rejects(jars.writeFile("5f1680e2", "plugins/x.jar", "x"), /Refused/, "write_file never writes jars");
+  await assert.rejects(jars.renameFile("5f1680e2", "x.yml", "plugins/x.jar"), /Refused/, "move_file never makes jars");
+  for (const paths of [["plugins/Foo"], ["world/datapacks/x"], ["plugins/LuckPerms/config.yml"]]) {
+    await assert.rejects(jars.compressFiles("5f1680e2", paths), /Refused/, paths[0]);
+  }
+});
+
+test("compress_files and jar uploads appear only with the opt-in, marked DESTRUCTIVE", async () => {
+  const toolsFor = async (c: PebbleHostClient) => {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createMcpServer(c).connect(serverSide);
+    const mcp = new Client({ name: "test", version: "0" });
+    await mcp.connect(clientSide);
+    const { tools } = await mcp.listTools();
+    await mcp.close();
+    return new Map(tools.map((t) => [t.name, t]));
+  };
+  const off = await toolsFor(client);
+  assert.ok(!off.has("compress_files"));
+  assert.doesNotMatch(off.get("upload_file_from_url")!.description!, /plugin jar/);
+  const on = await toolsFor(new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true }));
+  assert.match(on.get("upload_file_from_url")!.description!, /plugin jar/);
+  for (const name of ["compress_files", "upload_file_from_url", "upload_local_file", "lp_group_permission_set", "lp_group_permission_unset", "restore_backup", "install_server_version"]) {
+    const tool = on.get(name)!;
+    assert.match(tool.description!, /^DESTRUCTIVE:/, name);
+    assert.equal(tool.annotations?.destructiveHint, true, name);
+  }
+  assert.match(on.get("restore_backup")!.description!, /old ops .*LuckPerms/);
 });

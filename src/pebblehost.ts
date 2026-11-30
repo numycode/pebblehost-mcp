@@ -1,6 +1,6 @@
 import { BlockList, isIP } from "node:net";
 import WebSocket from "ws";
-import { checkConsoleCommand, checkWritablePath } from "./guard.js";
+import { checkConsoleCommand, checkFileTarget, checkFolderTarget, checkWritablePath, isCodeFolder } from "./guard.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
 const USER_AGENT = "pebblehost-mcp/0.3.0";
@@ -12,6 +12,11 @@ export interface Config {
   serverId?: string;
   /** When false (the default), tools refuse any server other than serverId. */
   allowAllServers: boolean;
+  /**
+   * PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES: allow uploading NAME.jar plugins directly into plugins/ and
+   * compress_files. Off by default, since a plugin jar runs arbitrary code (such as granting ranks).
+   */
+  allowJarsAndArchives?: boolean;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -25,9 +30,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     apiKey,
     panelUrl: (env.PEBBLEHOST_PANEL_URL?.trim() || DEFAULT_PANEL_URL).replace(/\/+$/, ""),
     serverId: env.PEBBLEHOST_SERVER_ID?.trim() || undefined,
-    allowAllServers: ["1", "true", "yes"].includes(env.PEBBLEHOST_ALLOW_ALL_SERVERS?.trim().toLowerCase() ?? ""),
+    allowAllServers: isTrue(env.PEBBLEHOST_ALLOW_ALL_SERVERS),
+    allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
   };
 }
+
+const isTrue = (value?: string) => ["1", "true", "yes"].includes(value?.trim().toLowerCase() ?? "");
 
 /** True when a and b name the same server: equal, or one is the 8-character identifier that prefixes the other's UUID. */
 function sameServer(a: string, b: string): boolean {
@@ -64,6 +72,11 @@ export function cleanConsoleLine(line: string): string {
 
 export class PebbleHostClient {
   constructor(private readonly config: Config) {}
+
+  /** Whether PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES is set. */
+  get allowsJarsAndArchives(): boolean {
+    return this.config.allowJarsAndArchives === true;
+  }
 
   /**
    * Resolves the server argument of a tool call. Unless PEBBLEHOST_ALLOW_ALL_SERVERS is set,
@@ -158,13 +171,13 @@ export class PebbleHostClient {
 
   /** Creates the file or replaces its whole content. */
   async writeFile(server: string, path: string, content: string): Promise<void> {
-    checkWritablePath(path);
+    checkFileTarget(path);
     await this.send("POST", this.filesPath(server, "write", { file: safePath(path) }), undefined, content);
   }
 
   /** Replaces oldText with newText, refusing ambiguous or missing matches so a wrong edit is never written. */
   async editFile(server: string, path: string, oldText: string, newText: string, replaceAll = false): Promise<number> {
-    checkWritablePath(path);
+    checkFileTarget(path);
     const content = await this.readFile(server, path);
     const count = oldText ? content.split(oldText).length - 1 : 0;
     if (count === 0) throw new Error(`The text to replace was not found in ${path}. Read the file and copy the text exactly.`);
@@ -178,13 +191,13 @@ export class PebbleHostClient {
   }
 
   async createFolder(server: string, path: string): Promise<void> {
-    checkWritablePath(path);
+    checkFolderTarget(path);
     await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: relative(path) });
   }
 
   async renameFile(server: string, from: string, to: string): Promise<void> {
     checkWritablePath(from);
-    checkWritablePath(to);
+    checkFileTarget(to);
     await this.request("PUT", this.filesPath(server, "rename"), {
       root: "/",
       files: [{ from: relative(from), to: relative(to) }],
@@ -202,25 +215,22 @@ export class PebbleHostClient {
   }
 
   async restoreFiles(server: string, paths: string[]): Promise<void> {
-    paths.forEach(checkWritablePath);
+    for (const path of paths) checkFileTarget(path);
     await this.request("POST", this.filesPath(server, "restore"), { root: "/", paths: paths.map(relative) });
   }
 
   /** Has the server download a file from a URL, waiting until the download finishes. */
-  async pullFile(server: string, url: string, directory: string, filename?: string): Promise<void> {
+  async pullFile(server: string, url: string, directory: string, filename: string): Promise<void> {
     checkPullUrl(url);
-    if (filename !== undefined && (/[\\/]/.test(filename) || filename === ".." || filename === ".")) {
+    // Always named by the caller, never by the download, so the name can be checked.
+    if (!filename || /[\\/]/.test(filename) || filename === ".." || filename === ".") {
       throw new Error("filename must be a plain file name without folders.");
     }
-    checkWritablePath(`${directory}/${filename ?? ""}`);
-    // The download could name itself ops.json, so at the root the name must be given and checked.
-    if (filename === undefined && relative(directory).replace(/\/+$/, "") === "") {
-      throw new Error("Give a filename when downloading into the server's root folder.");
-    }
+    checkFileTarget(`${directory}/${filename}`, { allowPluginJar: this.allowsJarsAndArchives });
     await this.request("POST", this.filesPath(server, "pull"), {
       url,
       root: safePath(directory),
-      ...(filename ? { filename } : { use_header: true }),
+      filename,
       foreground: true,
     });
   }
@@ -235,6 +245,10 @@ export class PebbleHostClient {
       throw new Error("All paths to compress must be in the same folder. Compress the folder that contains them instead.");
     }
     const [root] = parents;
+    if (!this.allowsJarsAndArchives) {
+      throw new Error("compress_files is off: it creates archives. Set PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true to allow it.");
+    }
+    if (isCodeFolder(root)) throw new Error(`Refused: archives can't be created in ${root || "/"}, where they could be loaded as code.`);
     return this.send("POST", this.filesPath(server, "compress"), {
       root: `/${root}`,
       files: paths.map((p) => splitPath(p).name),
@@ -244,7 +258,7 @@ export class PebbleHostClient {
   /** Uploads a local file's bytes through a one-time signed upload URL from the panel. */
   async uploadFile(server: string, name: string, bytes: Uint8Array<ArrayBuffer>, directory: string): Promise<void> {
     safePath(name);
-    checkWritablePath(`${directory}/${name}`);
+    checkFileTarget(`${directory}/${name}`, { allowPluginJar: this.allowsJarsAndArchives });
     const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "upload"));
     const url = new URL(attributes.url);
     url.searchParams.set("directory", `/${relative(directory)}`);

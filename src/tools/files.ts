@@ -7,6 +7,10 @@ import { DESTRUCTIVE, pathArg, serverArg, text, type ToolContext } from "./share
 // Large files would flood the conversation; read_file returns at most this many characters.
 const MAX_READ_CHARS = 100_000;
 
+// Shown in the descriptions of tools that create files.
+const CODE_FILES_NOTE =
+  "Archives and executables (.jar, .zip, .tar.gz, .7z, .sh, .py, .js, .exe, and similar) are refused, and only config files (.yml .yaml .json .properties .conf .toml) can go into plugins/.";
+
 const directoryArg = (what: string) =>
   z.string().default("/").describe(`${what}, relative to the server root, such as "plugins". Defaults to "/".`);
 
@@ -60,7 +64,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "write_file",
     {
       title: "Create or overwrite a file",
-      description: `${DESTRUCTIVE} replaces the file's entire content if it exists. Creates or overwrites a text file. To change part of an existing file, use edit_file instead. Files that control ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms and datapacks folders) are refused. The server and plugins usually read config changes only after a reload or restart.`,
+      description: `${DESTRUCTIVE} replaces the file's entire content if it exists. Creates or overwrites a text file. To change part of an existing file, use edit_file instead. Files that control ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms and datapacks folders) are refused. ${CODE_FILES_NOTE} The server and plugins usually read config changes only after a reload or restart.`,
       inputSchema: {
         server: serverArg,
         path: pathArg("File path"),
@@ -80,6 +84,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     {
       title: "Edit part of a file",
       description:
+        `${CODE_FILES_NOTE} ` +
         "Replaces exact text in a text file and saves it. old_text must match the file exactly, including indentation, and must occur once unless replace_all is set; otherwise nothing is written. Read the file first.",
       inputSchema: {
         server: serverArg,
@@ -116,7 +121,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "move_file",
     {
       title: "Rename or move a file",
-      description: "Renames or moves a file or folder. Both paths are relative to the server root.",
+      description: `Renames or moves a file or folder. Both paths are relative to the server root. The new path follows the same rules as write_file: ${CODE_FILES_NOTE}`,
       inputSchema: { server: serverArg, from: pathArg("Current path"), to: pathArg("New path") },
       annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
@@ -150,8 +155,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "restore_files",
     {
       title: "Restore deleted files",
-      description:
-        "Restores files or folders that delete_files moved to the trash in the last 24 hours, back to their original paths.",
+      description: `Restores files or folders that delete_files moved to the trash in the last 24 hours, back to their original paths. ${CODE_FILES_NOTE}`,
       inputSchema: {
         server: serverArg,
         paths: z.array(z.string().min(1)).min(1).describe("Original paths of the deleted files, relative to the server root."),
@@ -169,20 +173,23 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "upload_file_from_url",
     {
       title: "Upload a file from a URL",
-      description:
-        "Has the server download a file from a public URL into a folder, such as a plugin jar (LuckPerms, ViaVersion, EaglercraftXServer) into plugins/. Use this for binary files, which write_file cannot create. Returns once the download finishes; plugins load on the next restart.",
+      description: `${DESTRUCTIVE} replaces a file with the same name. Has the server download a file from a public URL into a folder under the given file name. ${
+        client.allowsJarsAndArchives
+          ? "A plugin jar (NAME.jar) may go directly into plugins/, and runs as code on the next restart; get the user's approval first. "
+          : ""
+      }${CODE_FILES_NOTE} Returns once the download finishes.`,
       inputSchema: {
         server: serverArg,
         url: z.string().url().describe("Direct download URL of the file."),
         directory: directoryArg("Destination folder"),
-        filename: z.string().optional().describe("File name to save as. Defaults to the name the download provides."),
+        filename: z.string().min(1).describe("File name to save as, such as \"config.yml\"."),
       },
       annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     async ({ server: arg, url, directory, filename }) => {
       const id = client.resolveServer(arg);
       await client.pullFile(id, url, directory, filename);
-      return text(`Downloaded ${url} into ${directory}${filename ? ` as ${filename}` : ""}.`);
+      return text(`Downloaded ${url} into ${directory} as ${filename}.`);
     },
   );
 
@@ -191,8 +198,9 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "upload_local_file",
     {
       title: "Upload a file from this computer",
-      description:
-        "Uploads a file from the computer running this MCP server (for example a plugin jar you built) into a folder on the server. A file with the same name is replaced.",
+      description: `${DESTRUCTIVE} replaces a file with the same name. Uploads a file from the computer running this MCP server into a folder on the server.${
+        client.allowsJarsAndArchives ? " A plugin jar (NAME.jar) may go directly into plugins/; get the user's approval first." : ""
+      } ${CODE_FILES_NOTE}`,
       inputSchema: {
         server: serverArg,
         local_path: z.string().min(1).describe("Absolute path of the file on the computer running this MCP server."),
@@ -223,17 +231,18 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     },
   );
 
-  server.registerTool(
+  // It can only make archives, so it needs the same opt-in as plugin jars.
+  if (client.allowsJarsAndArchives) server.registerTool(
     "compress_files",
     {
       title: "Zip files into an archive",
       description:
-        "Compresses files or folders into an archive created in the same folder. All paths must be in one folder. Runs in the background; call list_files on that folder to see the archive when it finishes.",
+        `${DESTRUCTIVE} creates an archive file, which could replace one with the same name. Compresses files or folders into an archive created in the same folder. All paths must be in one folder, not in plugins/. Runs in the background; call list_files on that folder to see the archive when it finishes.`,
       inputSchema: {
         server: serverArg,
         paths: z.array(z.string().min(1)).min(1).describe("Files or folders to include, all in the same folder."),
       },
-      annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     async ({ server: arg, paths }) => {
       const id = client.resolveServer(arg);

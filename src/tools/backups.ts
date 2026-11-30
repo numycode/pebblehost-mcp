@@ -83,7 +83,7 @@ export function registerBackupTools({ server, client }: ToolContext) {
     "restore_backup",
     {
       title: "Restore a backup",
-      description: `${DESTRUCTIVE} replaces the server's current files with the backup; changes since the backup are lost. Consider create_backup first. If list_backups shows a restore fee, set accept_restore_fee only after the user agrees to pay it.`,
+      description: `${DESTRUCTIVE} replaces the server's current files with the backup; changes since the backup are lost, and it can bring back old ops (ops.json) or LuckPerms ranks and permissions from when the backup was taken. Consider create_backup first. If list_backups shows a restore fee, set accept_restore_fee only after the user agrees to pay it.`,
       inputSchema: {
         server: serverArg,
         backup: backupArg,

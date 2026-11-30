@@ -133,3 +133,87 @@ export function checkWritablePath(path: string): void {
     );
   }
 }
+
+/** Archive formats and executable code: never created or overwritten by any tool. */
+const CODE_EXTENSIONS = new Set([
+  // Archives (multi-part ones like .tar.gz are caught by their parts).
+  "zip", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "zst", "7z", "rar", "war", "ear",
+  // Executables and scripts.
+  "jar", "sh", "bash", "py", "js", "mjs", "cjs", "bat", "cmd", "ps1", "exe", "so", "class",
+]);
+
+/** Plugins read these; nothing else may be written into plugins/. */
+const CONFIG_EXTENSIONS = [".yml", ".yaml", ".json", ".properties", ".conf", ".toml"];
+
+/**
+ * Splits a path into lowercase segments, percent-decoded (repeatedly, so %252E is caught), without
+ * empty and "." segments, and with trailing dots and spaces trimmed from each.
+ */
+function normalizedSegments(path: string): string[] {
+  let decoded = path;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      break;
+    }
+  }
+  // Control characters (a decoded %00, newlines) never belong in a file name.
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) throw new Error(`Refused: ${JSON.stringify(path)} contains control characters.`);
+  if (decoded.split(/[\\/]/).includes("..")) {
+    throw new Error(`Invalid path "${path}": ".." segments are not allowed. Use a path from the server root.`);
+  }
+  return decoded
+    .toLowerCase()
+    .split(/[\\/]/)
+    .map((s) => s.replace(/[. ]+$/, ""))
+    .filter((s) => s && s !== ".");
+}
+
+/** The name's extensions: "x.tar.gz" gives ["tar", "gz"]; a leading dot counts (".sh" gives ["sh"]). */
+const extensions = (name: string) => name.split(".").slice(1);
+
+/** True when a file name has any archive or executable extension, anywhere in it ("x.jar.yml" too). */
+export function isCodeFile(name: string): boolean {
+  return extensions(name).some((ext) => CODE_EXTENSIONS.has(ext));
+}
+
+export interface FileTargetOptions {
+  /** PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES: allow a plain NAME.jar directly in plugins/. */
+  allowPluginJar?: boolean;
+}
+
+/**
+ * Throws unless a tool may create or overwrite a file at this path: not protected (see
+ * checkWritablePath), no archive or executable extension, not the plugins folder itself, and inside
+ * plugins/ only config files (or, with the opt-in, a plugin jar directly in plugins/).
+ */
+export function checkFileTarget(path: string, { allowPluginJar = false }: FileTargetOptions = {}): void {
+  checkWritablePath(path);
+  const segments = normalizedSegments(path);
+  const name = segments.at(-1) ?? "";
+  const inPlugins = segments[0] === "plugins";
+  if (inPlugins && segments.length === 1) throw new Error("Refused: the plugins folder itself can't be replaced.");
+  if (allowPluginJar && inPlugins && segments.length === 2 && /^[^.]+\.jar$/.test(name)) return;
+  if (isCodeFile(name)) {
+    throw new Error(`Refused: ${path} is an archive or executable file, which this MCP server never creates or overwrites.`);
+  }
+  if (inPlugins && !CONFIG_EXTENSIONS.some((ext) => name.endsWith(ext))) {
+    throw new Error(`Refused: only config files (${CONFIG_EXTENSIONS.join(" ")}) can be written in plugins/, not ${path}.`);
+  }
+}
+
+/** Throws unless a folder may be created here: not protected and not named like an archive or executable. */
+export function checkFolderTarget(path: string): void {
+  checkWritablePath(path);
+  const name = normalizedSegments(path).at(-1) ?? "";
+  if (isCodeFile(name)) throw new Error(`Refused: a folder can't be named like an archive or executable (${path}).`);
+}
+
+/** True when an archive created in this folder could be loaded as code: plugins/ or a protected folder. */
+export function isCodeFolder(path: string): boolean {
+  const segments = normalizedSegments(path);
+  return segments[0] === "plugins" || isProtectedPath(path);
+}

@@ -38,8 +38,8 @@ Each tool runs one fixed command built from validated arguments and returns its 
 | `lp_group_info` | `lp group G info` |
 | `lp_group_permissions` | `lp group G permission info` |
 | `lp_group_permission_check` | `lp group G permission check NODE` |
-| `lp_group_permission_set` | `lp group G permission set NODE true\|false [world=W]` |
-| `lp_group_permission_unset` | `lp group G permission unset NODE [world=W]` |
+| `lp_group_permission_set` | **Destructive.** `lp group G permission set NODE true\|false [world=W]` |
+| `lp_group_permission_unset` | **Destructive.** `lp group G permission unset NODE [world=W]` |
 
 Groups must match `^[a-z0-9_-]{1,36}$`, nodes `^[A-Za-z0-9_.:-]{1,120}$`, and worlds `^[A-Za-z0-9_.-]{1,64}$`; `world=` is the only context. `set` and `unset` refuse `*`, any node starting with `luckperms.` or `group.`, `minecraft.command.op`, and `bukkit.command.op`, for every group.
 
@@ -50,7 +50,11 @@ Claude can never assign ranks or op:
 - No tool sends raw console commands. `create_schedule` command steps are checked, and any word that is a LuckPerms command (`lp`, `luckperms`, `perm(s)`, `permission(s)`, `lpv`, `lpb`, also as `/lp` or `luckperms:lp`), `op`, `deop`, `parent`, `promote`, `demote`, a track command, or a command that runs other commands (`execute`, `function`, `sudo`) is refused, so a step like `say no permission` is refused too.
 - The panel's player op endpoints aren't used.
 - File tools refuse to write, edit, move, delete, restore, or download into `ops.json`, `permissions.yml`, or `bukkit.yml` at the root, any `LuckPerms` folder, or any `datapacks` folder (a datapack load function could run `op`). Downloads into the root folder need an explicit `filename`. Archives can't be extracted, since their contents can't be checked first.
-- Still possible, so watch for it: installing a plugin jar or a script for a scripting plugin through `upload_file_from_url` runs arbitrary code, which could grant ranks; `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
+- No tool creates or overwrites archives or executable code: names with any of `.zip .tar .gz .tgz .xz .txz .bz2 .tbz2 .zst .7z .rar .war .ear .jar .sh .bash .py .js .mjs .cjs .bat .cmd .ps1 .exe .so .class` as an extension anywhere in the name (so `x.tar.gz` and `x.jar.yml` too) are refused for writing, editing, moving or renaming to, restoring, downloading, and uploading. Names are checked lowercased, percent-decoded, and with trailing dots and spaces removed; control characters (such as a decoded `%00`) are refused.
+- Inside `plugins/`, only config files (`.yml .yaml .json .properties .conf .toml`) can be written, moved in, or restored, and the `plugins` folder itself can't be replaced.
+- `upload_file_from_url` always needs a `filename`, so the download can't name itself.
+- Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/` or a protected folder). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.
+- Still possible, so watch for it: `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
 
 ### Velocity proxy (VPS)
 
@@ -69,18 +73,18 @@ Only when `VPS_SSH_HOST` is set (see [Velocity VPS tools](#velocity-vps-tools)).
 | `read_file` | Returns a text file (configs, logs); `tail_lines` reads the end of long logs. Output is cut at 100,000 characters. |
 | `write_file` | **Destructive** (replaces the whole file). Creates or overwrites a text file. |
 | `edit_file` | Replaces exact text in a file. Writes nothing if the text is missing, or appears more than once without `replace_all`. |
-| `upload_file_from_url` | Has the server download a public http(s) URL into a folder, such as a plugin jar into `plugins/`. Loopback, private, and link-local addresses are refused. |
-| `upload_local_file` | Uploads a file from the computer running this MCP server. Stdio only: the HTTP transport leaves it out, so a remote client can't read the server's files or environment. |
+| `upload_file_from_url` | **Destructive** (replaces a file with the same name). Has the server download a public http(s) URL into a folder under a given file name. Loopback, private, and link-local addresses are refused. Plugin jars only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. |
+| `upload_local_file` | **Destructive** (replaces a file with the same name). Uploads a file from the computer running this MCP server. Stdio only: the HTTP transport leaves it out, so a remote client can't read the server's files or environment. Plugin jars only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. |
 | `get_file_download_link` | One-time browser download link for a file. |
 | `create_folder` | Creates a directory. |
 | `move_file` | Renames or moves a file or folder. |
 | `delete_files` | **Destructive.** Moves files to PebbleHost's trash (restorable for 24 hours), or deletes permanently with `permanent`. |
 | `restore_files` | Restores files deleted to the trash. |
-| `compress_files` | Zips files or folders from one folder into an archive in that folder. |
+| `compress_files` | **Destructive.** Only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. Zips files or folders from one folder into an archive in that folder, not in `plugins/`. |
 
 Files that control ranks or op can be read but not changed; see [Rank guard](#rank-guard).
 
-File paths are relative to the server root, such as `server.properties` or `plugins/LuckPerms/config.yml`. Binary files (jars, worlds) can be uploaded, moved, archived, and deleted, but not read or written as text.
+File paths are relative to the server root, such as `server.properties` or `plugins/LuckPerms/config.yml`. Binary files can't be read or written as text; jars and archives can be deleted but not created, moved, or renamed (see [Rank guard](#rank-guard)).
 
 ### Backups
 
@@ -89,7 +93,7 @@ File paths are relative to the server root, such as `server.properties` or `plug
 | `list_backups` | Backups with size, export state, and restore fee, plus operations in progress. |
 | `create_backup` | Starts a backup. |
 | `get_backup_download_link` | Download link for a backup. PebbleHost only serves exported backups, so the first call on an unexported backup starts the export; call again once it finishes. |
-| `restore_backup` | **Destructive.** Replaces the current files with the backup. If PebbleHost lists a restore fee, it refuses unless `accept_restore_fee` is set. |
+| `restore_backup` | **Destructive.** Replaces the current files with the backup, which can bring back old ops or LuckPerms data. If PebbleHost lists a restore fee, it refuses unless `accept_restore_fee` is set. |
 | `delete_backup` | **Destructive.** Permanently deletes a backup. |
 
 ### Server settings and version
@@ -118,7 +122,7 @@ These parts of the requested feature set are missing or limited because PebbleHo
 - **Console history.** There is no REST endpoint for console output. The console comes from the node's websocket, which keeps only about the last 150 lines and nothing while the server is offline.
 - **Backup options.** Creating a backup takes no name, file exclusions, or lock option. Download needs an export step first.
 - **Archives.** Compressing runs in the background with no completion signal, so check with `list_files`. The archive name is chosen by PebbleHost. Extracting is left out (see [Rank guard](#rank-guard)).
-- **Binary file editing.** Files are read and written as text; jars and world files can only be uploaded, moved, archived, or deleted.
+- **Binary file editing.** Files are read and written as text; other binary files can only be uploaded, moved, or deleted, and jars and archives only deleted unless `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES` is set.
 
 ### Not yet verified against a live server
 
@@ -156,6 +160,7 @@ The server reads its settings from environment variables only; nothing is stored
 | `PEBBLEHOST_API_KEY` | Yes | Your panel API key. |
 | `PEBBLEHOST_SERVER_ID` | Yes, for everything except `list_servers` | The server the tools act on: its 8-character identifier or UUID. Run `list_servers` once without it to find the identifier. |
 | `PEBBLEHOST_ALLOW_ALL_SERVERS` | No | Set to `true` to let tools act on other servers on the account through their `server` argument. Off by default. |
+| `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES` | No | Set to `true` to allow uploading plugin jars (`NAME.jar` directly in `plugins/`) and to turn on `compress_files`. Off by default; see [Rank guard](#rank-guard). |
 | `PEBBLEHOST_PANEL_URL` | No | Panel base URL. Defaults to `https://panel.pebblehost.com`. |
 
 `.env.example` lists them. `.env` files are git-ignored, but this server does not load them itself; your MCP client passes the variables.

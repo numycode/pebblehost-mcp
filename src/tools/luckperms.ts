@@ -2,7 +2,7 @@
 // guard.ts); nothing here can assign a player a rank or op.
 import { z } from "zod";
 import { luckperms } from "../guard.js";
-import { serverArg, text, type ToolContext } from "./shared.js";
+import { DESTRUCTIVE, serverArg, text, type ToolContext } from "./shared.js";
 
 const LOG_TAIL_LINES = 30;
 
@@ -70,7 +70,7 @@ export function registerLuckPermsTools({ server, client }: ToolContext) {
     {
       title: "Set a LuckPerms group permission",
       description:
-        "Runs `lp group G permission set NODE true|false [world=W]`, giving or denying one permission node to everyone in the group. Assigning players to groups, ranks, and op is never possible.",
+        `${DESTRUCTIVE} changes what everyone in the group may do. Runs \`lp group G permission set NODE true|false [world=W]\`, giving or denying one permission node to the group. Assigning players to groups, ranks, and op is never possible.`,
       inputSchema: {
         server: serverArg,
         group: groupArg,
@@ -87,7 +87,7 @@ export function registerLuckPermsTools({ server, client }: ToolContext) {
     "lp_group_permission_unset",
     {
       title: "Remove a LuckPerms group permission",
-      description: "Runs `lp group G permission unset NODE [world=W]`, removing a node set directly on the group.",
+      description: `${DESTRUCTIVE} changes what everyone in the group may do. Runs \`lp group G permission unset NODE [world=W]\`, removing a node set directly on the group.`,
       inputSchema: { server: serverArg, group: groupArg, node: nodeArg, world: worldArg },
       annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
