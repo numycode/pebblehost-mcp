@@ -12,6 +12,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import {
   AccessDeniedError,
   InvalidGrantError,
+  InvalidRequestError,
   InvalidTargetError,
   InvalidTokenError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -24,6 +25,7 @@ import {
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { isIP } from "node:net";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import type { PebbleHostClient } from "./pebblehost.js";
@@ -49,6 +51,8 @@ export interface HttpConfig {
   clientId: string;
   clientSecret: string;
   ownerPassword: string;
+  /** Proxies whose X-Forwarded-For is trusted (MCP_TRUST_PROXY): IPs, CIDR ranges, or "loopback". */
+  trustProxy: string[];
 }
 
 export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig {
@@ -78,6 +82,16 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
       problems.push("MCP_PUBLIC_URL is not a valid URL.");
     }
   }
+  const trustProxy = (env.MCP_TRUST_PROXY ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  for (const entry of trustProxy) {
+    const [address, prefix, extra] = entry.split("/");
+    const family = isIP(address);
+    const bits = family === 4 ? 32 : 128;
+    const validPrefix = prefix === undefined || (/^\d+$/.test(prefix) && Number(prefix) <= bits);
+    if (entry !== "loopback" && (!family || !validPrefix || extra !== undefined)) {
+      problems.push(`MCP_TRUST_PROXY entry "${entry}" must be an IP address, a CIDR range, or "loopback".`);
+    }
+  }
   if (problems.length || !publicUrl) throw new Error(`HTTP transport is not configured:\n- ${problems.join("\n- ")}`);
 
   return {
@@ -88,6 +102,7 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
     clientId,
     clientSecret,
     ownerPassword,
+    trustProxy,
   };
 }
 
@@ -122,6 +137,8 @@ const now = () => Math.floor(Date.now() / 1000);
 const randomId = () => randomBytes(32).toString("base64url");
 // RFC 7636: 43 to 128 characters from the unreserved set.
 const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
+// An S256 code_challenge is base64url without padding; allow the verifier's length range.
+const CODE_CHALLENGE = /^[A-Za-z0-9_-]{43,128}$/;
 
 /** Deletes the entries of a map of expiry times (seconds) that have passed. */
 function prune<K>(map: Map<K, { expiresAt: number }>) {
@@ -199,6 +216,9 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
 
   /** Shows the owner sign-in page. The SDK has already checked the client, redirect URI, and PKCE method. */
   async authorize(_client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+    if (!CODE_CHALLENGE.test(params.codeChallenge)) {
+      throw new InvalidRequestError("code_challenge must be 43 to 128 base64url characters.");
+    }
     this.checkResource(params.resource);
     const login = this.sign({
       typ: "login",
@@ -311,13 +331,22 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   }
 }
 
+/** Decodes application/x-www-form-urlencoded text ("+" is a space), or returns undefined if malformed. */
+function formDecode(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, " "));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Prepares client authentication for the SDK's token endpoint, which reads credentials only from
  * the form body (client_secret_post). This also accepts them as HTTP Basic auth
  * (client_secret_basic), the OAuth default. The SDK compares secrets with !==, so this compares
  * them in constant time first and blanks a wrong one, which the SDK then rejects as invalid_client.
  */
-function clientAuth(clientSecret: string) {
+function clientAuth(clientId: string, clientSecret: string) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const body = (req.body ??= {}) as Record<string, unknown>;
     const header = req.headers.authorization;
@@ -325,12 +354,14 @@ function clientAuth(clientSecret: string) {
       const decoded = Buffer.from(header.slice(6), "base64").toString();
       const colon = decoded.indexOf(":");
       if (colon > 0) {
-        try {
-          body.client_id ??= decodeURIComponent(decoded.slice(0, colon));
-          body.client_secret = decodeURIComponent(decoded.slice(colon + 1));
-        } catch {
-          body.client_secret = "";
-        }
+        // RFC 6749 section 2.3.1 form-urlencodes both before Basic encoding. Some clients send them
+        // unencoded, so a value that matches exactly as sent is accepted too.
+        const [rawId, rawSecret] = [decoded.slice(0, colon), decoded.slice(colon + 1)];
+        const id = formDecode(rawId);
+        const secret = formDecode(rawSecret);
+        body.client_id ??= safeEqual(rawId, clientId) ? rawId : (id ?? rawId);
+        body.client_secret =
+          (secret !== undefined && safeEqual(secret, clientSecret)) || safeEqual(rawSecret, clientSecret) ? clientSecret : "";
       }
     }
     if (typeof body.client_secret === "string" && !safeEqual(body.client_secret, clientSecret)) body.client_secret = "";
@@ -341,8 +372,9 @@ function clientAuth(clientSecret: string) {
 export function createHttpApp(config: HttpConfig, client: PebbleHostClient): express.Express {
   const app = express();
   app.disable("x-powered-by");
-  // cloudflared runs on the same machine or the Docker network, so trust its X-Forwarded-For for rate limiting.
-  app.set("trust proxy", "loopback, uniquelocal");
+  // Rate limits key on req.ip. X-Forwarded-For is honored only from the proxies in MCP_TRUST_PROXY
+  // (cloudflared); otherwise anyone could pick their own address with the header.
+  app.set("trust proxy", config.trustProxy.length ? config.trustProxy : false);
 
   const provider = new OwnerOAuthProvider(config);
   const metadata = {
@@ -354,7 +386,7 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
   app.get("/.well-known/oauth-authorization-server", (_req, res) => {
     res.json(metadata);
   });
-  app.use("/token", express.urlencoded({ extended: false }), clientAuth(config.clientSecret));
+  app.use("/token", express.urlencoded({ extended: false }), clientAuth(config.clientId, config.clientSecret));
   app.use(
     mcpAuthRouter({
       provider,
@@ -366,7 +398,8 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
 
   app.post(
     "/oauth/approve",
-    rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }),
+    // Only failed sign-ins count toward either limit.
+    rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, skipSuccessfulRequests: true, standardHeaders: true, legacyHeaders: false }),
     // Also cap failed sign-ins from all addresses together, so many IPs can't guess in parallel.
     // During an attack this can lock the owner out for up to an hour.
     rateLimit({
@@ -412,14 +445,22 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
     await transport.handleRequest(req, res, req.body);
   });
 
-  // Generic errors only: Express's default handler shows stack traces unless NODE_ENV=production.
-  app.use((err: { status?: number; message?: string }, _req: Request, res: Response, _next: NextFunction) => {
-    const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
-    if (status === 500) console.error(err);
-    res.status(status).json({ error: status === 500 ? "Internal server error." : "Bad request." });
-  });
+  app.use(errorHandler);
 
   return app;
+}
+
+/**
+ * Answers with a generic error; Express's default handler shows stack traces unless NODE_ENV=production.
+ * A 500 logs only the error's name and message: errors can carry request headers (with tokens) or config.
+ */
+export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
+  const e = (err ?? {}) as { status?: unknown; name?: unknown; message?: unknown };
+  const status = typeof e.status === "number" && e.status >= 400 && e.status < 500 ? e.status : 500;
+  if (status === 500) {
+    console.error(`Internal error: ${String(e.name ?? "Error")}: ${String(e.message ?? "")}`.slice(0, 500));
+  }
+  res.status(status).json({ error: status === 500 ? "Internal server error." : "Bad request." });
 }
 
 const escapeHtml = (s: string) =>

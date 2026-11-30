@@ -6,12 +6,14 @@ import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CLAUDE_CALLBACK, createHttpApp, loadHttpConfig } from "../src/http.js";
+import express from "express";
+import { CLAUDE_CALLBACK, createHttpApp, errorHandler, loadHttpConfig } from "../src/http.js";
 import { PebbleHostClient } from "../src/pebblehost.js";
 
 const PANEL_KEY = "fake-panel-key";
 const CLIENT_ID = "claude-connector";
-const CLIENT_SECRET = "s".repeat(40);
+// Has characters that RFC 6749 Basic auth form-urlencodes: "+", "/", "=", ":", "%", and a space.
+const CLIENT_SECRET = `${"s".repeat(32)}+/=: %a`;
 const PASSWORD = "correct horse battery";
 
 const panel = createServer((req, res) => {
@@ -23,7 +25,9 @@ const panel = createServer((req, res) => {
 });
 const mcp: Server = createServer();
 let base = "";
-let app: (base: string) => ReturnType<typeof createHttpApp>;
+let app: (base: string, env?: Record<string, string>) => ReturnType<typeof createHttpApp>;
+// Everything the server logs while the tests run, checked for secrets at the end.
+const logged: string[] = [];
 
 const listen = (server: Server) =>
   new Promise<string>((resolve) =>
@@ -34,16 +38,20 @@ before(async () => {
   const panelUrl = await listen(panel);
   base = await listen(mcp);
   const client = new PebbleHostClient({ apiKey: PANEL_KEY, panelUrl, serverId: "abcd1234", allowAllServers: false });
-  app = (url) =>
+  app = (url, env = {}) =>
     createHttpApp(
       loadHttpConfig({
         MCP_PUBLIC_URL: url,
         MCP_OAUTH_CLIENT_ID: CLIENT_ID,
         MCP_OAUTH_CLIENT_SECRET: CLIENT_SECRET,
         MCP_OWNER_PASSWORD: PASSWORD,
+        ...env,
       }),
       client,
     );
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    console[method] = (...args: unknown[]) => void logged.push(args.map((a) => (a instanceof Error ? `${a.stack}` : typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  }
   mcp.on("request", app(base));
 });
 after(() => {
@@ -54,13 +62,13 @@ after(() => {
 const verifier = "v".repeat(64);
 const challenge = createHash("sha256").update(verifier).digest("base64url");
 
-function authorizeUrl(redirectUri = CLAUDE_CALLBACK) {
+function authorizeUrl(redirectUri = CLAUDE_CALLBACK, codeChallenge = challenge) {
   const url = new URL("/authorize", base);
   url.search = new URLSearchParams({
     response_type: "code",
     client_id: CLIENT_ID,
     redirect_uri: redirectUri,
-    code_challenge: challenge,
+    code_challenge: codeChallenge,
     code_challenge_method: "S256",
     state: "xyz",
     resource: `${base}/mcp`,
@@ -83,12 +91,14 @@ async function newCode() {
   return new URL((await signIn(PASSWORD)).headers.get("location")!).searchParams.get("code")!;
 }
 
-const token = (body: Record<string, string>, basicAuth = true) =>
+// application/x-www-form-urlencoded, as RFC 6749 section 2.3.1 requires inside Basic auth.
+const formEncode = (value: string) => encodeURIComponent(value).replace(/%20/g, "+");
+const basic = (secret: string) => `Basic ${Buffer.from(`${formEncode(CLIENT_ID)}:${secret}`).toString("base64")}`;
+
+const token = (body: Record<string, string>, basicAuth = true, authorization = basic(formEncode(CLIENT_SECRET))) =>
   fetch(new URL("/token", base), {
     method: "POST",
-    headers: basicAuth
-      ? { Authorization: `Basic ${Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64")}` }
-      : {},
+    headers: basicAuth ? { Authorization: authorization } : {},
     body: new URLSearchParams(body),
   });
 
@@ -217,11 +227,87 @@ test("an access token from the flow runs PebbleHost tools over Streamable HTTP, 
   await client.close();
 });
 
-test("failed sign-ins are capped across all addresses, not only per address", async () => {
-  // A separate app, so its limit doesn't lock out the other tests.
+test("Basic client auth is form-urlencoded per RFC 6749, and an unencoded secret also works", async () => {
+  const exchange = { grant_type: "authorization_code", code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK };
+  assert.match(formEncode(CLIENT_SECRET), /\+%25a$/, "the encoded secret has a space as +");
+  for (const authorization of [basic(formEncode(CLIENT_SECRET)), basic(encodeURIComponent(CLIENT_SECRET)), basic(CLIENT_SECRET)]) {
+    const res = await token({ ...exchange, code: await newCode() }, true, authorization);
+    assert.ok((await res.json()).access_token, authorization);
+  }
+  // "+" left unencoded decodes to a space, so this secret is wrong both decoded and as sent.
+  const wrong = await token({ ...exchange, code: "unused" }, true, basic(formEncode(CLIENT_SECRET).replace("%2B", "+")));
+  assert.equal((await wrong.json()).error, "invalid_client");
+});
+
+test("/authorize refuses a code_challenge that is not 43 to 128 base64url characters", async () => {
+  for (const bad of ["short", "a".repeat(42), "a".repeat(129), `${"a".repeat(42)}=`, `${"a".repeat(42)}+`, `${"a".repeat(42)}/`]) {
+    const res = await fetch(authorizeUrl(CLAUDE_CALLBACK, bad), { redirect: "manual" });
+    assert.equal(res.status, 302, bad);
+    const location = new URL(res.headers.get("location")!);
+    assert.equal(`${location.origin}${location.pathname}`, CLAUDE_CALLBACK);
+    assert.equal(location.searchParams.get("error"), "invalid_request", bad);
+    assert.equal(location.searchParams.get("state"), "xyz");
+  }
+  assert.equal((await fetch(authorizeUrl(CLAUDE_CALLBACK, "a".repeat(128)))).status, 200);
+});
+
+test("MCP_TRUST_PROXY accepts only IPs, CIDR ranges, and loopback", () => {
+  const env = { MCP_PUBLIC_URL: "https://mcp.example.com", MCP_OAUTH_CLIENT_ID: CLIENT_ID, MCP_OAUTH_CLIENT_SECRET: CLIENT_SECRET, MCP_OWNER_PASSWORD: PASSWORD };
+  assert.deepEqual(loadHttpConfig(env).trustProxy, []);
+  assert.deepEqual(loadHttpConfig({ ...env, MCP_TRUST_PROXY: "172.30.0.2, 10.0.0.0/8,loopback,fd00::/8" }).trustProxy, [
+    "172.30.0.2",
+    "10.0.0.0/8",
+    "loopback",
+    "fd00::/8",
+  ]);
+  for (const bad of ["true", "1", "uniquelocal", "10.0.0.0/33", "cloudflared", "10.0.0.1/8/1"]) {
+    assert.throws(() => loadHttpConfig({ ...env, MCP_TRUST_PROXY: bad }), /MCP_TRUST_PROXY/, bad);
+  }
+});
+
+test("X-Forwarded-For is ignored unless MCP_TRUST_PROXY names the proxy", async () => {
   const server = createServer();
   const origin = await listen(server);
   server.on("request", app(origin));
+  try {
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await signIn("wrong password", { "X-Forwarded-For": `203.0.113.${i}` }, origin)).status, 401);
+    }
+    const res = await signIn(PASSWORD, { "X-Forwarded-For": "198.51.100.7" }, origin);
+    assert.equal(res.status, 429, "a forged address doesn't get a fresh per-address limit");
+  } finally {
+    server.close();
+  }
+});
+
+test("a 500 logs only the error's name and message, and answers generically", async () => {
+  const errorApp = express();
+  errorApp.get("/boom", () => {
+    throw Object.assign(new TypeError("token store unavailable"), {
+      headers: { authorization: `Bearer ${CLIENT_SECRET}` },
+      config: { clientSecret: CLIENT_SECRET, ownerPassword: PASSWORD, apiKey: PANEL_KEY },
+    });
+  });
+  errorApp.use(errorHandler);
+  const server = createServer(errorApp);
+  const origin = await listen(server);
+  try {
+    const before = logged.length;
+    const res = await fetch(`${origin}/boom`);
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: "Internal server error." });
+    assert.deepEqual(logged.slice(before), ["Internal error: TypeError: token store unavailable"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("failed sign-ins are capped across all addresses, not only per address", async () => {
+  // A separate app, so its limit doesn't lock out the other tests. It trusts the test's
+  // X-Forwarded-For, as it would cloudflared's, so each attempt comes from another address.
+  const server = createServer();
+  const origin = await listen(server);
+  server.on("request", app(origin, { MCP_TRUST_PROXY: "127.0.0.1" }));
   try {
     for (let i = 0; i < 30; i++) {
       const res = await signIn("wrong password", { "X-Forwarded-For": `203.0.113.${i}` }, origin);
@@ -233,4 +319,11 @@ test("failed sign-ins are capped across all addresses, not only per address", as
   } finally {
     server.close();
   }
+});
+
+test("no secret or token appears in anything the server logged", () => {
+  const all = logged.join("\n");
+  assert.ok(logged.length > 0, "the 500 test logged something");
+  for (const secret of [CLIENT_SECRET, PASSWORD, PANEL_KEY, formEncode(CLIENT_SECRET)]) assert.ok(!all.includes(secret));
+  assert.ok(!/Bearer|eyJ/.test(all), "no Authorization header or signed token");
 });

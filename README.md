@@ -167,7 +167,7 @@ The server is its own OAuth 2.1 authorization server, built for one owner:
 - **Owner password.** When you click Connect in claude.ai, the server shows a sign-in page that asks for `MCP_OWNER_PASSWORD`. Only then does it issue an authorization code (S256 PKCE required, single use, 5 minutes) to `https://claude.ai/api/mcp/auth_callback`.
 - **Tokens.** Access tokens last 1 hour and refresh tokens 30 days. They are HMAC-signed and bound to this server's `/mcp` URL, so they survive restarts. Changing the client secret or the owner password revokes every token.
 - **Refresh tokens rotate.** Each works once; presenting a used one revokes every token from that sign-in, so a stolen refresh token stops working as soon as either party uses it again. The record of used refresh tokens is kept in memory, so it is lost on restart.
-- **Password guessing is limited** to 10 attempts per address per 15 minutes, and 30 failed attempts per hour from all addresses together. While someone is guessing, that cap can also hold you off for up to an hour.
+- **Password guessing is limited** to 10 failed attempts per address per 15 minutes, and 30 failed attempts per hour from all addresses together. While someone is guessing, that cap can also hold you off for up to an hour.
 - **Every `/mcp` request needs a valid access token.** Without one the server answers `401` with a `WWW-Authenticate` header pointing at its OAuth metadata, which is how Claude starts sign-in.
 
 ### HTTP configuration
@@ -182,6 +182,7 @@ These are in addition to the `PEBBLEHOST_*` variables above.
 | `MCP_OAUTH_CLIENT_SECRET` | Yes | At least 32 characters. Generate with `openssl rand -base64 48`. |
 | `MCP_OWNER_PASSWORD` | Yes | At least 12 characters; asked for on the sign-in page. Use a long random one. |
 | `HOST`, `PORT` | No | Listen address. Default `127.0.0.1:3000`; the Docker image uses `0.0.0.0:3000`. |
+| `MCP_TRUST_PROXY` | No | Comma-separated proxies whose `X-Forwarded-For` is trusted for rate limiting: IP addresses, CIDR ranges, or `loopback`. Set it to `cloudflared`'s address, such as `172.30.0.2` in the Docker setup below, or `loopback` when `cloudflared` runs on the same host. Default: trust no proxy. All requests then share the proxy's limits; nothing breaks, but one guesser can hold you off the sign-in page. |
 
 ### Run it with Docker behind a Cloudflare Tunnel
 
@@ -209,6 +210,7 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
    MCP_OAUTH_CLIENT_ID=claude
    MCP_OAUTH_CLIENT_SECRET=...
    MCP_OWNER_PASSWORD=...
+   MCP_TRUST_PROXY=172.30.0.2
    ```
 
 3. **Create the tunnel** in the Cloudflare dashboard (Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared). Copy its token. Add a public hostname, such as `mcp.example.com`, with service `http://pebblehost-mcp:3000`.
@@ -216,11 +218,11 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
 4. **Run the server and `cloudflared` on one Docker network:**
 
    ```sh
-   docker network create mcp
+   docker network create --subnet 172.30.0.0/24 mcp
    docker run -d --name pebblehost-mcp --network mcp --restart unless-stopped \
      --read-only --cap-drop ALL --security-opt no-new-privileges \
      --env-file ~/.config/pebblehost-mcp/env pebblehost-mcp
-   docker run -d --name cloudflared --network mcp --restart unless-stopped \
+   docker run -d --name cloudflared --network mcp --ip 172.30.0.2 --restart unless-stopped \
      cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <tunnel-token>
    ```
 
@@ -229,7 +231,7 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
 Notes:
 
 - Don't put Cloudflare Access, Bot Fight Mode, or a WAF challenge in front of this hostname. Claude connects from Anthropic's servers (`160.79.104.0/21`) and can't pass a browser challenge. The OAuth sign-in protects it instead. If you add WAF rules, allow that range.
-- Rate limits use the client IP from `cloudflared`'s `X-Forwarded-For`, which the server trusts only from private and loopback addresses.
+- Rate limits use the client IP from `X-Forwarded-For` only when the request comes from an address in `MCP_TRUST_PROXY`. Giving `cloudflared` a fixed IP (`--ip 172.30.0.2` above) lets you trust exactly that container. Pick another subnet if `172.30.0.0/24` is already in use.
 - To revoke Claude's access, change `MCP_OAUTH_CLIENT_SECRET` or `MCP_OWNER_PASSWORD` and restart the container.
 
 ### Add it in claude.ai

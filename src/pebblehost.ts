@@ -623,7 +623,11 @@ for (const [net, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
   ["172.16.0.0", 12], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ] as const) PRIVATE_ADDRESSES.addSubnet(net, prefix, "ipv4");
-for (const [net, prefix] of [["::", 127], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) {
+// IPv6 forms that embed an IPv4 address (IPv4-compatible and -mapped, NAT64, 6to4) are refused outright.
+for (const [net, prefix] of [
+  ["::", 96], ["::ffff:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["2002::", 16],
+  ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
+] as const) {
   PRIVATE_ADDRESSES.addSubnet(net, prefix, "ipv6");
 }
 
@@ -644,15 +648,10 @@ function checkPullUrl(raw: string) {
   // URL has already normalized IPv4 forms such as 0x7f.1 or 2130706433 to dotted decimal.
   const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   const family = isIP(host);
-  // IPv4-mapped IPv6 (::ffff:10.0.0.1, which URL writes as ::ffff:a00:1) is checked as IPv4.
-  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  const mappedV4 = mapped && [mapped[1], mapped[2]].flatMap((h) => [parseInt(h, 16) >> 8, parseInt(h, 16) & 255]).join(".");
   const blocked =
     family === 0
       ? !host.includes(".") || /\.(localhost|local|internal|home\.arpa)$/.test(host)
-      : mappedV4
-        ? PRIVATE_ADDRESSES.check(mappedV4, "ipv4")
-        : PRIVATE_ADDRESSES.check(host, family === 4 ? "ipv4" : "ipv6");
+      : PRIVATE_ADDRESSES.check(host, family === 4 ? "ipv4" : "ipv6");
   if (blocked) throw new Error(`Refusing to download from ${url.hostname}: only public internet addresses are allowed.`);
 }
 

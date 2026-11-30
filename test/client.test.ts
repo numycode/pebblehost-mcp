@@ -248,6 +248,10 @@ test("paths with .. segments and downloads from private addresses never reach th
     "http://127.0.0.1:8080/",
     "http://2130706433/",
     "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:8.8.8.8]/",
+    "http://[64:ff9b::a9fe:a9fe]/",
+    "http://[64:ff9b:1::a00:1]/",
+    "http://[2002:c0a8:101::1]/",
     "http://169.254.169.254/latest/meta-data/",
     "http://192.168.1.1/",
     "http://[fd00::1]/",
@@ -263,4 +267,6 @@ test("paths with .. segments and downloads from private addresses never reach th
 
   await client.pullFile("5f1680e2", "https://example.com/a.jar", "plugins");
   assert.equal(calls.at(-1)?.body.url, "https://example.com/a.jar");
+  await client.pullFile("5f1680e2", "http://[2606:4700::1111]/a.jar", "plugins");
+  assert.equal(calls.at(-1)?.body.url, "http://[2606:4700::1111]/a.jar", "public IPv6 is allowed");
 });
