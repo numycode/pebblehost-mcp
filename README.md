@@ -22,10 +22,44 @@ Tools marked **destructive** start their description with `DESTRUCTIVE:` and say
 | Tool | What it does |
 | --- | --- |
 | `read_console` | The most recent console lines, up to a `lines` limit (the node keeps about the last 150), plus anything printed while listening. |
-| `send_command` | Runs a console command, such as `lp user Steve parent set admin`, and returns the output printed over the next few seconds. |
 | `list_players` | Online players, by running `list` and reading its output. |
 
 For older output, or when the server is offline, use `read_file` on `logs/latest.log` with `tail_lines`.
+
+There is no tool for arbitrary console commands; see [Rank guard](#rank-guard).
+
+### LuckPerms groups
+
+Each tool runs one fixed command built from validated arguments and returns its console output, or the end of `logs/latest.log` if none comes back. The server must be running.
+
+| Tool | Command |
+| --- | --- |
+| `lp_list_groups` | `lp listgroups` |
+| `lp_group_info` | `lp group G info` |
+| `lp_group_permissions` | `lp group G permission info` |
+| `lp_group_permission_check` | `lp group G permission check NODE` |
+| `lp_group_permission_set` | `lp group G permission set NODE true\|false [world=W]` |
+| `lp_group_permission_unset` | `lp group G permission unset NODE [world=W]` |
+
+Groups must match `^[a-z0-9_-]{1,36}$`, nodes `^[A-Za-z0-9_.:-]{1,120}$`, and worlds `^[A-Za-z0-9_.-]{1,64}$`; `world=` is the only context. `set` and `unset` refuse `*`, any node starting with `luckperms.` or `group.`, `minecraft.command.op`, and `bukkit.command.op`, for every group.
+
+### Rank guard
+
+Claude can never assign ranks or op:
+
+- No tool sends raw console commands. `create_schedule` command steps are checked, and any word that is a LuckPerms command (`lp`, `luckperms`, `perm(s)`, `permission(s)`, `lpv`, `lpb`, also as `/lp` or `luckperms:lp`), `op`, `deop`, `parent`, `promote`, `demote`, a track command, or a command that runs other commands (`execute`, `function`, `sudo`) is refused, so a step like `say no permission` is refused too.
+- The panel's player op endpoints aren't used.
+- File tools refuse to write, edit, move, delete, restore, or download into `ops.json`, `permissions.yml`, or `bukkit.yml` at the root, any `LuckPerms` folder, or any `datapacks` folder (a datapack load function could run `op`). Downloads into the root folder need an explicit `filename`. Archives can't be extracted, since their contents can't be checked first.
+- Still possible, so watch for it: installing a plugin jar or a script for a scripting plugin through `upload_file_from_url` runs arbitrary code, which could grant ranks; `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
+
+### Velocity proxy (VPS)
+
+Only when `VPS_SSH_HOST` is set (see [Velocity VPS tools](#velocity-vps-tools)).
+
+| Tool | What it does |
+| --- | --- |
+| `velocity_logs` | The last 200 lines of the Velocity container's logs, with IP addresses and long token-like strings redacted. |
+| `velocity_restart` | **Destructive.** Restarts the Velocity container, disconnecting every player on the network. |
 
 ### Files
 
@@ -43,7 +77,8 @@ For older output, or when the server is offline, use `read_file` on `logs/latest
 | `delete_files` | **Destructive.** Moves files to PebbleHost's trash (restorable for 24 hours), or deletes permanently with `permanent`. |
 | `restore_files` | Restores files deleted to the trash. |
 | `compress_files` | Zips files or folders from one folder into an archive in that folder. |
-| `extract_archive` | **Destructive** (overwrites files with the same names). Unzips an archive into its folder. |
+
+Files that control ranks or op can be read but not changed; see [Rank guard](#rank-guard).
 
 File paths are relative to the server root, such as `server.properties` or `plugins/LuckPerms/config.yml`. Binary files (jars, worlds) can be uploaded, moved, archived, and deleted, but not read or written as text.
 
@@ -82,7 +117,7 @@ These parts of the requested feature set are missing or limited because PebbleHo
 - **Online player list.** The API has no documented endpoint for players currently online. Its `/minecraft/players` endpoint lists players who have ever joined, without a documented format, so `list_players` uses the console `list` command instead and needs the server running. The Minecraft query protocol is not used.
 - **Console history.** There is no REST endpoint for console output. The console comes from the node's websocket, which keeps only about the last 150 lines and nothing while the server is offline.
 - **Backup options.** Creating a backup takes no name, file exclusions, or lock option. Download needs an export step first.
-- **Archives.** Compress and extract run in the background with no completion signal, so check with `list_files`. The archive name is chosen by PebbleHost.
+- **Archives.** Compressing runs in the background with no completion signal, so check with `list_files`. The archive name is chosen by PebbleHost. Extracting is left out (see [Rank guard](#rank-guard)).
 - **Binary file editing.** Files are read and written as text; jars and world files can only be uploaded, moved, archived, or deleted.
 
 ### Not yet verified against a live server
@@ -211,6 +246,11 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
    MCP_OAUTH_CLIENT_SECRET=...
    MCP_OWNER_PASSWORD=...
    MCP_TRUST_PROXY=172.30.0.2
+   # Only for the Velocity tools; see "Velocity VPS tools" below.
+   VPS_SSH_HOST=vps.example.com
+   VPS_SSH_USER=ketchupagent
+   VPS_SSH_KEY_FILE=/run/secrets/vps_key
+   VPS_SSH_KNOWN_HOSTS=/run/secrets/vps_known_hosts
    ```
 
 3. **Create the tunnel** in the Cloudflare dashboard (Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared). Copy its token. Add a public hostname, such as `mcp.example.com`, with service `http://pebblehost-mcp:3000`.
@@ -221,7 +261,10 @@ These steps are for a Linux machine at home (such as Fedora) with Docker. The tu
    docker network create --subnet 172.30.0.0/24 mcp
    docker run -d --name pebblehost-mcp --network mcp --restart unless-stopped \
      --read-only --cap-drop ALL --security-opt no-new-privileges \
-     --env-file ~/.config/pebblehost-mcp/env pebblehost-mcp
+     --env-file ~/.config/pebblehost-mcp/env \
+     -v ~/.config/pebblehost-mcp/vps_key:/run/secrets/vps_key:ro \
+     -v ~/.config/pebblehost-mcp/vps_known_hosts:/run/secrets/vps_known_hosts:ro \
+     pebblehost-mcp
    docker run -d --name cloudflared --network mcp --ip 172.30.0.2 --restart unless-stopped \
      cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <tunnel-token>
    ```
@@ -233,6 +276,35 @@ Notes:
 - Don't put Cloudflare Access, Bot Fight Mode, or a WAF challenge in front of this hostname. Claude connects from Anthropic's servers (`160.79.104.0/21`) and can't pass a browser challenge. The OAuth sign-in protects it instead. If you add WAF rules, allow that range.
 - Rate limits use the client IP from `X-Forwarded-For` only when the request comes from an address in `MCP_TRUST_PROXY`. Giving `cloudflared` a fixed IP (`--ip 172.30.0.2` above) lets you trust exactly that container. Pick another subnet if `172.30.0.0/24` is already in use.
 - To revoke Claude's access, change `MCP_OAUTH_CLIENT_SECRET` or `MCP_OWNER_PASSWORD` and restart the container.
+
+### Velocity VPS tools
+
+`velocity_logs` and `velocity_restart` SSH to the VPS that runs the `ketchup-velocity-test` Velocity container. The VPS only lets this key run one script, which accepts `logs` or `restart` and nothing else, and the MCP server sends exactly one of those two words. Leave `VPS_SSH_HOST` unset to turn the tools off; then drop the two `-v` lines above.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `VPS_SSH_HOST` | For these tools | VPS hostname or IP address. |
+| `VPS_SSH_USER` | With the host | `ketchupagent`. |
+| `VPS_SSH_KEY_FILE` | With the host | Private key path inside the container: `/run/secrets/vps_key`. |
+| `VPS_SSH_KNOWN_HOSTS` | With the host | known_hosts file pinning the VPS host key: `/run/secrets/vps_known_hosts`. ssh runs with strict host key checking against this file only. |
+| `VPS_SSH_PORT` | No | Default 22. |
+
+1. **Make a key** on the machine that runs the container. It runs as the image's `node` user (uid 1000), so the key must belong to uid 1000 and be readable only by it:
+
+   ```sh
+   ssh-keygen -t ed25519 -N "" -C pebblehost-mcp -f ~/.config/pebblehost-mcp/vps_key
+   sudo chown 1000:1000 ~/.config/pebblehost-mcp/vps_key && chmod 600 ~/.config/pebblehost-mcp/vps_key
+   ```
+
+2. **Set up the VPS** (Debian 13) as root with [`scripts/vps-setup.sh`](scripts/vps-setup.sh), giving the public IP this machine connects from and the public key:
+
+   ```sh
+   sh vps-setup.sh 203.0.113.10 "$(cat vps_key.pub)"
+   ```
+
+   It creates the `ketchupagent` user (no password, not in the `docker` group), installs `/usr/local/bin/ketchup-vps-cmd`, allows exactly `docker logs --tail 200 ketchup-velocity-test` and `docker restart ketchup-velocity-test` through `/etc/sudoers.d/ketchupagent` (checked with `visudo -c`), and writes and prints the `authorized_keys` line `restrict,from="IP",command="/usr/local/bin/ketchup-vps-cmd" <key>`. Run it again to change the IP or key.
+
+3. **Pin the host key.** On the VPS, print its fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. On this machine, run `ssh-keyscan -t ed25519 vps.example.com > ~/.config/pebblehost-mcp/vps_known_hosts` (add `-p PORT` for another port), then check that `ssh-keygen -lf ~/.config/pebblehost-mcp/vps_known_hosts` shows the same fingerprint.
 
 ### Add it in claude.ai
 
@@ -247,7 +319,7 @@ The connector works the same in Claude Desktop and mobile once added. Claude Cod
 
 PebbleHost's current game panel exposes a Pterodactyl-style Client API at `https://panel.pebblehost.com/api/client`, documented in PebbleHost's OpenAPI spec at [api.pebblehost.com](https://api.pebblehost.com/) ([`api.yaml`](https://api.pebblehost.com/api.yaml)). Requests authenticate with `Authorization: Bearer <API key>`. Each tool maps to endpoints under `/api/client/servers/{server}/`: `resources`, `power`, `command`, `files/*`, `backups/*`, `startup/*`, `projects/*`, and `schedules/*`.
 
-The console uses `GET /websocket`, which returns a short-lived token and the node's console websocket. `read_console`, `send_command`, and `list_players` connect to it using the [Pterodactyl Wings console protocol](https://docs.pterodactyl.io/v1/api/client-server/get-console-details): send `auth` with the token, then `send logs` for recent history, and collect `console output` events. The connection sends the panel URL as its `Origin`, as the daemon requires.
+The console uses `GET /websocket`, which returns a short-lived token and the node's console websocket. `read_console`, `list_players`, and the `lp_*` tools connect to it using the [Pterodactyl Wings console protocol](https://docs.pterodactyl.io/v1/api/client-server/get-console-details): send `auth` with the token, then `send logs` for recent history, and collect `console output` events. The connection sends the panel URL as its `Origin`, as the daemon requires.
 
 `edit_file` reads the file, replaces the text locally, and writes the whole file back, so an edit made in the panel between those two calls would be overwritten.
 
@@ -256,5 +328,5 @@ The older PebbleHost knowledge base article about a Multicraft-based "Game Panel
 ## Development
 
 ```sh
-npm test   # builds, then runs the tests against a fake panel and console websocket, and the HTTP transport's OAuth flow
+npm test   # builds, then runs the tests against a fake panel and console websocket, the HTTP transport's OAuth flow, the rank guard, and the VPS tools with a stand-in ssh
 ```

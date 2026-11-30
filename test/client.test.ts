@@ -4,7 +4,10 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { WebSocketServer } from "ws";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { PebbleHostClient } from "../src/pebblehost.js";
+import { createMcpServer } from "../src/server.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
 const KEY = "test-key";
@@ -12,6 +15,8 @@ const TOKEN = "jwt-token";
 
 let panelUrl = "";
 let running = true;
+// When set, the console prints nothing for commands, as when output only reaches the log file.
+let silent = false;
 const commands: string[] = [];
 const sockets = new Set<(line: string) => void>();
 const wsOrigins: string[] = [];
@@ -72,7 +77,7 @@ const http = createServer(async (req, res) => {
     const { command } = JSON.parse(await body(req));
     commands.push(command);
     // The game answers on the console, after the request returns.
-    setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
+    if (!silent) setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
     return json(204);
   }
   json(404, { errors: [{ code: "NotFound", status: "404", detail: req.url }] });
@@ -186,16 +191,10 @@ test("a local file uploads as multipart to the signed URL, into the requested fo
   assert.deepEqual(uploads.at(-1), { directory: "/plugins", name: "LuckPerms.jar", content: "jar-bytes" });
 });
 
-test("archives are created and extracted relative to their own folder", async () => {
+test("archives are created relative to their own folder", async () => {
   calls.length = 0;
   await client.compressFiles("5f1680e2", ["plugins/LuckPerms", "/plugins/ViaVersion.jar"]);
-  await client.extractArchive("5f1680e2", "plugins/pack.zip");
-  await client.extractArchive("5f1680e2", "world.zip");
-  assert.deepEqual(calls.map((c) => c.body), [
-    { root: "/plugins", files: ["LuckPerms", "ViaVersion.jar"] },
-    { root: "/plugins", file: "pack.zip" },
-    { root: "/", file: "world.zip" },
-  ]);
+  assert.deepEqual(calls.map((c) => c.body), [{ root: "/plugins", files: ["LuckPerms", "ViaVersion.jar"] }]);
   await assert.rejects(client.compressFiles("5f1680e2", ["plugins/a.jar", "config/b.yml"]), /same folder/);
 });
 
@@ -242,7 +241,7 @@ test("paths with .. segments and downloads from private addresses never reach th
   const writesBefore = writes.length;
   await assert.rejects(client.readFile("5f1680e2", "../../etc/passwd"), /"\.\." segments/);
   await assert.rejects(client.writeFile("5f1680e2", "plugins/../../x", "x"), /"\.\." segments/);
-  await assert.rejects(client.extractArchive("5f1680e2", "..\\pack.zip"), /"\.\." segments/);
+  await assert.rejects(client.renameFile("5f1680e2", "..\\pack.zip", "pack.zip"), /"\.\." segments/);
   await assert.rejects(client.deleteFiles("5f1680e2", ["ok.txt", "a/.."], false), /"\.\." segments/);
   for (const url of [
     "http://127.0.0.1:8080/",
@@ -269,4 +268,70 @@ test("paths with .. segments and downloads from private addresses never reach th
   assert.equal(calls.at(-1)?.body.url, "https://example.com/a.jar");
   await client.pullFile("5f1680e2", "http://[2606:4700::1111]/a.jar", "plugins");
   assert.equal(calls.at(-1)?.body.url, "http://[2606:4700::1111]/a.jar", "public IPv6 is allowed");
+});
+
+test("file changes that could grant ranks or op are refused before reaching the panel", async () => {
+  calls.length = 0;
+  const writesBefore = writes.length;
+  await assert.rejects(client.writeFile("5f1680e2", "ops.json", "[]"), /Refused/);
+  await assert.rejects(client.editFile("5f1680e2", "plugins/LuckPerms/config.yml", "a", "b"), /Refused/);
+  await assert.rejects(client.writeFile("5f1680e2", "world/datapacks/x/pack.mcmeta", "{}"), /Refused/);
+  await assert.rejects(client.writeFile("5f1680e2", "bukkit.yml", "x"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "notes.json", "ops.json"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "plugins/LuckPerms", "plugins/LP"), /Refused/);
+  await assert.rejects(client.deleteFiles("5f1680e2", ["plugins/x.jar", "ops.json"], false), /Refused/);
+  await assert.rejects(client.restoreFiles("5f1680e2", ["permissions.yml"]), /Refused/);
+  await assert.rejects(client.createFolder("5f1680e2", "world/datapacks"), /Refused/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/ops.json", "/", "ops.json"), /Refused/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/x.jar", "plugins/LuckPerms"), /Refused/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/download", "/"), /Give a filename/);
+  await assert.rejects(client.uploadFile("5f1680e2", "ops.json", new Uint8Array(1), "/"), /Refused/);
+  await assert.rejects(
+    client.createSchedule(
+      "5f1680e2",
+      { name: "x", is_active: true, minute: "0", hour: "4", day_of_month: "*", month: "*", day_of_week: "*" },
+      [{ action: "command", payload: "lp user Steve parent set admin", time_offset: 0, continue_on_failure: false }],
+    ),
+    /Refused/,
+  );
+  assert.equal(calls.length, 0);
+  assert.equal(writes.length, writesBefore);
+});
+
+test("no tool can send a raw console command, and the lp_* tools send only the commands they build", async () => {
+  running = true;
+  silent = false;
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(client).connect(serverSide);
+  const mcp = new Client({ name: "test", version: "0" });
+  await mcp.connect(clientSide);
+  const names = (await mcp.listTools()).tools.map((t) => t.name);
+  for (const gone of ["send_command", "extract_archive", "velocity_logs", "velocity_restart"]) assert.ok(!names.includes(gone), gone);
+
+  commands.length = 0;
+  const set = await mcp.callTool({
+    name: "lp_group_permission_set",
+    arguments: { group: "builder", node: "worldedit.wand", value: true, world: "world_nether" },
+  });
+  assert.equal(set.isError, undefined);
+  assert.match((set.content as Array<{ text: string }>)[0].text, /ran lp group builder permission set worldedit\.wand true world=world_nether/);
+
+  for (const args of [
+    { group: "builder", node: "group.admin", value: true },
+    { group: "builder", node: "luckperms.user.parent.set", value: true },
+    { group: "builder info; op Steve", node: "x.y", value: true },
+    { group: "builder", node: "x.y", value: true, world: "w server=lobby" },
+  ]) {
+    const refused = await mcp.callTool({ name: "lp_group_permission_set", arguments: args });
+    assert.equal(refused.isError, true, JSON.stringify(args));
+  }
+  assert.deepEqual(commands, ["lp group builder permission set worldedit.wand true world=world_nether"]);
+
+  // With no console output, the end of logs/latest.log is returned instead.
+  silent = true;
+  files.set("logs/latest.log", "old line\n[12:00:02 INFO]: builder has worldedit.wand set to true\n");
+  const check = await mcp.callTool({ name: "lp_group_permission_check", arguments: { group: "builder", node: "worldedit.wand" } });
+  assert.match((check.content as Array<{ text: string }>)[0].text, /No console output came back[\s\S]*builder has worldedit\.wand set to true/);
+  silent = false;
+  await mcp.close();
 });

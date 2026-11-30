@@ -60,7 +60,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "write_file",
     {
       title: "Create or overwrite a file",
-      description: `${DESTRUCTIVE} replaces the file's entire content if it exists. Creates or overwrites a text file. To change part of an existing file, use edit_file instead. The server and plugins usually read config changes only after a reload or restart.`,
+      description: `${DESTRUCTIVE} replaces the file's entire content if it exists. Creates or overwrites a text file. To change part of an existing file, use edit_file instead. Files that control ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms and datapacks folders) are refused. The server and plugins usually read config changes only after a reload or restart.`,
       inputSchema: {
         server: serverArg,
         path: pathArg("File path"),
@@ -239,21 +239,6 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
       const id = client.resolveServer(arg);
       const result = await client.compressFiles(id, paths);
       return text(`Compression started for ${paths.join(", ")}.${result ? `\n${result}` : ""}`);
-    },
-  );
-
-  server.registerTool(
-    "extract_archive",
-    {
-      title: "Unzip an archive",
-      description: `${DESTRUCTIVE} files in the archive replace existing files with the same paths. Extracts a .zip, .tar.gz, or similar archive into the folder that contains it. Runs in the background; call list_files afterwards.`,
-      inputSchema: { server: serverArg, path: pathArg("Archive path") },
-      annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    },
-    async ({ server: arg, path }) => {
-      const id = client.resolveServer(arg);
-      await client.extractArchive(id, path);
-      return text(`Extraction of ${path} started.`);
     },
   );
 }

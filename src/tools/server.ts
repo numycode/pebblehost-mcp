@@ -101,40 +101,6 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
   );
 
-  server.registerTool(
-    "send_command",
-    {
-      title: "Run a console command",
-      description:
-        'Runs a command in the server console, without a leading slash (for example "say Hello", "lp user Steve parent set admin", "whitelist add Steve"), and returns the console output printed in the next wait_seconds. The server must be running.',
-      inputSchema: {
-        server: serverArg,
-        command: z.string().min(1).describe("The console command, without a leading slash."),
-        wait_seconds: z
-          .number()
-          .min(0)
-          .max(30)
-          .default(3)
-          .describe("Seconds to collect output after sending. 0 sends without reading output."),
-      },
-      annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    async ({ server: arg, command, wait_seconds }) => {
-      const id = client.resolveServer(arg);
-      if (wait_seconds === 0) {
-        await client.sendCommand(id, command);
-        return text(`Sent "${command}" to server ${id}.`);
-      }
-      const capture = await client.captureConsole(id, {
-        command,
-        history: false,
-        waitMs: wait_seconds * 1000,
-        maxLines: 500,
-      });
-      const output = capture.lines.join("\n") || "(no console output in that time)";
-      return text(`Sent "${command}" to server ${id}. Console output:\n${output}`);
-    },
-  );
 
   server.registerTool(
     "read_console",

@@ -30,6 +30,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { rateLimit } from "express-rate-limit";
 import type { PebbleHostClient } from "./pebblehost.js";
 import { createMcpServer } from "./server.js";
+import type { VpsConfig } from "./vps.js";
 
 /** The redirect URI of claude.ai, Claude Desktop, and Claude mobile. */
 export const CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
@@ -369,7 +370,7 @@ function clientAuth(clientId: string, clientSecret: string) {
   };
 }
 
-export function createHttpApp(config: HttpConfig, client: PebbleHostClient): express.Express {
+export function createHttpApp(config: HttpConfig, client: PebbleHostClient, vps?: VpsConfig): express.Express {
   const app = express();
   app.disable("x-powered-by");
   // Rate limits key on req.ip. X-Forwarded-For is honored only from the proxies in MCP_TRUST_PROXY
@@ -435,7 +436,7 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient): exp
     }
     // A fresh server and transport per request keeps no state between requests or restarts.
     // No local file access: the container's files include /proc/self/environ, which holds every secret.
-    const server = createMcpServer(client, { localFiles: false });
+    const server = createMcpServer(client, { localFiles: false, vps });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();

@@ -1,5 +1,6 @@
 import { BlockList, isIP } from "node:net";
 import WebSocket from "ws";
+import { checkConsoleCommand, checkWritablePath } from "./guard.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
 const USER_AGENT = "pebblehost-mcp/0.3.0";
@@ -157,11 +158,13 @@ export class PebbleHostClient {
 
   /** Creates the file or replaces its whole content. */
   async writeFile(server: string, path: string, content: string): Promise<void> {
+    checkWritablePath(path);
     await this.send("POST", this.filesPath(server, "write", { file: safePath(path) }), undefined, content);
   }
 
   /** Replaces oldText with newText, refusing ambiguous or missing matches so a wrong edit is never written. */
   async editFile(server: string, path: string, oldText: string, newText: string, replaceAll = false): Promise<number> {
+    checkWritablePath(path);
     const content = await this.readFile(server, path);
     const count = oldText ? content.split(oldText).length - 1 : 0;
     if (count === 0) throw new Error(`The text to replace was not found in ${path}. Read the file and copy the text exactly.`);
@@ -175,10 +178,13 @@ export class PebbleHostClient {
   }
 
   async createFolder(server: string, path: string): Promise<void> {
+    checkWritablePath(path);
     await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: relative(path) });
   }
 
   async renameFile(server: string, from: string, to: string): Promise<void> {
+    checkWritablePath(from);
+    checkWritablePath(to);
     await this.request("PUT", this.filesPath(server, "rename"), {
       root: "/",
       files: [{ from: relative(from), to: relative(to) }],
@@ -187,6 +193,7 @@ export class PebbleHostClient {
 
   /** By default PebbleHost moves deleted files to a trash bin they can be restored from for 24 hours. */
   async deleteFiles(server: string, paths: string[], permanent: boolean): Promise<void> {
+    paths.forEach(checkWritablePath);
     await this.request("POST", this.filesPath(server, "delete"), {
       root: "/",
       files: paths.map(relative),
@@ -195,6 +202,7 @@ export class PebbleHostClient {
   }
 
   async restoreFiles(server: string, paths: string[]): Promise<void> {
+    paths.forEach(checkWritablePath);
     await this.request("POST", this.filesPath(server, "restore"), { root: "/", paths: paths.map(relative) });
   }
 
@@ -203,6 +211,11 @@ export class PebbleHostClient {
     checkPullUrl(url);
     if (filename !== undefined && (/[\\/]/.test(filename) || filename === ".." || filename === ".")) {
       throw new Error("filename must be a plain file name without folders.");
+    }
+    checkWritablePath(`${directory}/${filename ?? ""}`);
+    // The download could name itself ops.json, so at the root the name must be given and checked.
+    if (filename === undefined && relative(directory).replace(/\/+$/, "") === "") {
+      throw new Error("Give a filename when downloading into the server's root folder.");
     }
     await this.request("POST", this.filesPath(server, "pull"), {
       url,
@@ -228,18 +241,13 @@ export class PebbleHostClient {
     });
   }
 
-  /** Extracts an archive into the folder that contains it, as the panel does. */
-  async extractArchive(server: string, path: string): Promise<void> {
-    const { dir, name } = splitPath(path);
-    await this.send("POST", this.filesPath(server, "extract"), { root: `/${dir}`, file: name });
-  }
-
   /** Uploads a local file's bytes through a one-time signed upload URL from the panel. */
   async uploadFile(server: string, name: string, bytes: Uint8Array<ArrayBuffer>, directory: string): Promise<void> {
+    safePath(name);
+    checkWritablePath(`${directory}/${name}`);
     const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "upload"));
     const url = new URL(attributes.url);
     url.searchParams.set("directory", `/${relative(directory)}`);
-    safePath(name);
     const form = new FormData();
     form.append("files", new Blob([bytes]), name);
     const res = await fetch(url, { method: "POST", body: form, headers: { "User-Agent": USER_AGENT } });
@@ -354,6 +362,7 @@ export class PebbleHostClient {
 
   /** Creates a schedule and then its tasks in order; tasks run in that order when the schedule fires. */
   async createSchedule(server: string, schedule: NewSchedule, tasks: NewScheduleTask[]): Promise<ScheduleAttributes> {
+    for (const task of tasks) if (task.action === "command") checkConsoleCommand(task.payload);
     const { attributes } = await this.request<{ attributes: ScheduleAttributes }>(
       "POST",
       this.serverPath(server, "schedules"),
