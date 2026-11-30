@@ -1,0 +1,621 @@
+import WebSocket from "ws";
+
+export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
+const USER_AGENT = "pebblehost-mcp/0.2.0";
+
+export interface Config {
+  apiKey: string;
+  panelUrl: string;
+  /** The server the tools act on (PEBBLEHOST_SERVER_ID). */
+  serverId?: string;
+  /** When false (the default), tools refuse any server other than serverId. */
+  allowAllServers: boolean;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const apiKey = env.PEBBLEHOST_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      "PEBBLEHOST_API_KEY is not set. Create an API key in the PebbleHost game panel (account settings) and pass it to this server as an environment variable.",
+    );
+  }
+  return {
+    apiKey,
+    panelUrl: (env.PEBBLEHOST_PANEL_URL?.trim() || DEFAULT_PANEL_URL).replace(/\/+$/, ""),
+    serverId: env.PEBBLEHOST_SERVER_ID?.trim() || undefined,
+    allowAllServers: ["1", "true", "yes"].includes(env.PEBBLEHOST_ALLOW_ALL_SERVERS?.trim().toLowerCase() ?? ""),
+  };
+}
+
+/** True when a and b name the same server: equal, or one is the 8-character identifier that prefixes the other's UUID. */
+function sameServer(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x === y || (x.length === 8 && y.startsWith(`${x}-`)) || (y.length === 8 && x.startsWith(`${y}-`));
+}
+
+export type PowerSignal = "start" | "stop" | "restart" | "kill";
+
+export interface ConsoleCapture {
+  /** Last power state the daemon reported over the websocket (offline, starting, running, stopping). */
+  state: string | null;
+  lines: string[];
+}
+
+interface ConsoleOptions {
+  /** How long to keep listening after authenticating. */
+  waitMs: number;
+  /** Keep only the last this many lines. */
+  maxLines: number;
+  /** Replay the daemon's recent console history first (Wings "send logs"). */
+  history: boolean;
+  /** Command to run once the socket is listening, so its output is captured. */
+  command?: string;
+}
+
+// Strips ANSI escape sequences (colors, cursor moves) that Minecraft and the daemon put in console lines.
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+
+export function cleanConsoleLine(line: string): string {
+  return line.replace(ANSI, "").replace(/\r/g, "");
+}
+
+export class PebbleHostClient {
+  constructor(private readonly config: Config) {}
+
+  /**
+   * Resolves the server argument of a tool call. Unless PEBBLEHOST_ALLOW_ALL_SERVERS is set,
+   * only the configured PEBBLEHOST_SERVER_ID is allowed.
+   */
+  resolveServer(server?: string): string {
+    const requested = server?.trim();
+    const configured = this.config.serverId;
+    if (this.config.allowAllServers) {
+      const id = requested || configured;
+      if (!id) throw new Error("No server given. Call list_servers and pass a server identifier.");
+      return id;
+    }
+    if (!configured) {
+      throw new Error(
+        "PEBBLEHOST_SERVER_ID is not set. Call list_servers to find the server's identifier, then set PEBBLEHOST_SERVER_ID in this MCP server's environment.",
+      );
+    }
+    if (requested && !sameServer(requested, configured)) {
+      throw new Error(
+        `This MCP server is limited to server ${configured} (PEBBLEHOST_SERVER_ID). Set PEBBLEHOST_ALLOW_ALL_SERVERS=true to manage other servers.`,
+      );
+    }
+    return configured;
+  }
+
+  /** True when the server may be managed under the current server restriction. */
+  isAllowed(server: { identifier: string; uuid: string }): boolean {
+    if (this.config.allowAllServers || !this.config.serverId) return true;
+    return sameServer(server.identifier, this.config.serverId) || sameServer(server.uuid, this.config.serverId);
+  }
+
+  /** Sends a JSON body (or a raw text body when rawBody is set) and returns the response text. */
+  private async send(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    rawBody?: string,
+  ): Promise<string> {
+    const contentType = rawBody !== undefined ? "text/plain" : body !== undefined ? "application/json" : undefined;
+    const res = await fetch(`${this.config.panelUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.config.apiKey}`,
+        Accept: "application/json",
+        "User-Agent": USER_AGENT,
+        ...(contentType ? { "Content-Type": contentType } : {}),
+      },
+      body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`PebbleHost API ${method} ${path} failed: ${describeError(res.status, text)}`);
+    return text;
+  }
+
+  async request<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+    const text = await this.send(method, path, body);
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
+
+  /** Path of a per-server Client API endpoint, such as serverPath(id, "backups"). */
+  private serverPath(server: string, rest: string, query?: Record<string, string>): string {
+    const qs = query ? `?${new URLSearchParams(query)}` : "";
+    return `/api/client/servers/${encodeURIComponent(server)}/${rest}${qs}`;
+  }
+
+  private filesPath(server: string, action: string, query?: Record<string, string>): string {
+    return this.serverPath(server, `files/${action}`, query);
+  }
+
+  async listFiles(server: string, directory: string): Promise<FileEntry[]> {
+    const { data } = await this.request<{ data: Array<{ attributes: FileAttributes }> }>(
+      "GET",
+      this.filesPath(server, "list", { directory }),
+    );
+    return data.map(({ attributes: a }) => ({
+      name: a.name,
+      type: a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory" ? "directory" : "file",
+      size: a.size === null || a.size === undefined ? null : Number(a.size),
+      modified: a.modified ?? null,
+    }));
+  }
+
+  /** Reads a text file. Throws on binary files, which the API returns as raw bytes. */
+  async readFile(server: string, path: string): Promise<string> {
+    const content = await this.send("GET", this.filesPath(server, "contents", { file: path }));
+    if (content.includes("\u0000")) {
+      throw new Error(`${path} is a binary file; only text files can be read.`);
+    }
+    return content;
+  }
+
+  /** Creates the file or replaces its whole content. */
+  async writeFile(server: string, path: string, content: string): Promise<void> {
+    await this.send("POST", this.filesPath(server, "write", { file: path }), undefined, content);
+  }
+
+  /** Replaces oldText with newText, refusing ambiguous or missing matches so a wrong edit is never written. */
+  async editFile(server: string, path: string, oldText: string, newText: string, replaceAll = false): Promise<number> {
+    const content = await this.readFile(server, path);
+    const count = oldText ? content.split(oldText).length - 1 : 0;
+    if (count === 0) throw new Error(`The text to replace was not found in ${path}. Read the file and copy the text exactly.`);
+    if (count > 1 && !replaceAll) {
+      throw new Error(
+        `The text to replace appears ${count} times in ${path}. Include more surrounding lines to make it unique, or set replace_all.`,
+      );
+    }
+    await this.writeFile(server, path, content.split(oldText).join(newText));
+    return count;
+  }
+
+  async createFolder(server: string, path: string): Promise<void> {
+    await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: relative(path) });
+  }
+
+  async renameFile(server: string, from: string, to: string): Promise<void> {
+    await this.request("PUT", this.filesPath(server, "rename"), {
+      root: "/",
+      files: [{ from: relative(from), to: relative(to) }],
+    });
+  }
+
+  /** By default PebbleHost moves deleted files to a trash bin they can be restored from for 24 hours. */
+  async deleteFiles(server: string, paths: string[], permanent: boolean): Promise<void> {
+    await this.request("POST", this.filesPath(server, "delete"), {
+      root: "/",
+      files: paths.map(relative),
+      permanent,
+    });
+  }
+
+  async restoreFiles(server: string, paths: string[]): Promise<void> {
+    await this.request("POST", this.filesPath(server, "restore"), { root: "/", paths: paths.map(relative) });
+  }
+
+  /** Has the server download a file from a URL, waiting until the download finishes. */
+  async pullFile(server: string, url: string, directory: string, filename?: string): Promise<void> {
+    await this.request("POST", this.filesPath(server, "pull"), {
+      url,
+      root: directory,
+      ...(filename ? { filename } : { use_header: true }),
+      foreground: true,
+    });
+  }
+
+  /**
+   * Compresses files into an archive created in their shared parent directory.
+   * The API takes a base directory plus names relative to it, so all paths must share one parent.
+   */
+  async compressFiles(server: string, paths: string[]): Promise<string> {
+    const parents = new Set(paths.map((p) => splitPath(p).dir));
+    if (parents.size !== 1) {
+      throw new Error("All paths to compress must be in the same folder. Compress the folder that contains them instead.");
+    }
+    const [root] = parents;
+    return this.send("POST", this.filesPath(server, "compress"), {
+      root: `/${root}`,
+      files: paths.map((p) => splitPath(p).name),
+    });
+  }
+
+  /** Extracts an archive into the folder that contains it, as the panel does. */
+  async extractArchive(server: string, path: string): Promise<void> {
+    const { dir, name } = splitPath(path);
+    await this.send("POST", this.filesPath(server, "extract"), { root: `/${dir}`, file: name });
+  }
+
+  /** Uploads a local file's bytes through a one-time signed upload URL from the panel. */
+  async uploadFile(server: string, name: string, bytes: Uint8Array<ArrayBuffer>, directory: string): Promise<void> {
+    const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "upload"));
+    const url = new URL(attributes.url);
+    url.searchParams.set("directory", `/${relative(directory)}`);
+    const form = new FormData();
+    form.append("files", new Blob([bytes]), name);
+    const res = await fetch(url, { method: "POST", body: form, headers: { "User-Agent": USER_AGENT } });
+    if (!res.ok) throw new Error(`Upload failed: ${describeError(res.status, await res.text())}`);
+  }
+
+  async fileDownloadUrl(server: string, path: string): Promise<string> {
+    const { attributes } = await this.request<{ attributes: { url: string } }>(
+      "GET",
+      this.filesPath(server, "download", { file_path: path }),
+    );
+    return attributes.url;
+  }
+
+  // Backups
+
+  async listBackups(server: string): Promise<BackupAttributes[]> {
+    const { data } = await this.request<{ data: Array<{ attributes: BackupAttributes }> }>(
+      "GET",
+      this.serverPath(server, "backups"),
+    );
+    return data.map((d) => d.attributes);
+  }
+
+  /** Backup, export, and restore operations still running on the node. */
+  backupStatus(server: string): Promise<unknown> {
+    return this.request("GET", this.serverPath(server, "backups/status"));
+  }
+
+  async createBackup(server: string): Promise<void> {
+    await this.send("POST", this.serverPath(server, "backups"));
+  }
+
+  /**
+   * Returns a download URL for a backup. PebbleHost only serves exported backups, so for one
+   * that is not exported yet this starts the export and returns null.
+   */
+  async backupDownloadUrl(server: string, backup: string): Promise<string | null> {
+    const found = await this.findBackup(server, backup);
+    const id = encodeURIComponent(found.uuid);
+    if (!found.is_exported) {
+      await this.send("POST", this.serverPath(server, `backups/${id}/export`));
+      return null;
+    }
+    const { attributes } = await this.request<{ attributes: { url: string } }>(
+      "GET",
+      this.serverPath(server, `backups/${id}/download`),
+    );
+    return attributes.url;
+  }
+
+  /** Looks a backup up by UUID or numeric ID, so destructive calls only ever target a backup that exists. */
+  async findBackup(server: string, backup: string): Promise<BackupAttributes> {
+    const found = (await this.listBackups(server)).find((b) => b.uuid === backup || String(b.id) === backup);
+    if (!found) throw new Error(`No backup ${backup} on this server. Call list_backups for the IDs.`);
+    return found;
+  }
+
+  async restoreBackup(server: string, backup: string): Promise<BackupAttributes> {
+    const found = await this.findBackup(server, backup);
+    await this.send("POST", this.serverPath(server, `backups/${encodeURIComponent(found.uuid)}/restore`));
+    return found;
+  }
+
+  async deleteBackup(server: string, backup: string): Promise<BackupAttributes> {
+    const found = await this.findBackup(server, backup);
+    await this.send("DELETE", this.serverPath(server, `backups/${encodeURIComponent(found.uuid)}`));
+    return found;
+  }
+
+  // Startup settings and server software
+
+  async getStartupVariables(server: string): Promise<StartupVariable[]> {
+    const { data } = await this.request<{ data: Array<{ attributes: StartupVariable }> }>(
+      "GET",
+      this.serverPath(server, "startup"),
+    );
+    return data.map((d) => d.attributes);
+  }
+
+  async setStartupVariable(server: string, key: string, value: string): Promise<StartupVariable> {
+    const { attributes } = await this.request<{ attributes: StartupVariable }>(
+      "PUT",
+      this.serverPath(server, "startup/variable"),
+      { key, value },
+    );
+    return attributes;
+  }
+
+  /** Server software (Paper, Purpur, Velocity, ...) and their installable versions. */
+  async listProjects(server: string): Promise<ProjectAttributes[]> {
+    const { data } = await this.request<{ data: Array<{ attributes: ProjectAttributes }> }>(
+      "GET",
+      this.serverPath(server, "projects"),
+    );
+    return data.map((d) => d.attributes);
+  }
+
+  installProjectVersion(server: string, versionId: number): Promise<unknown> {
+    return this.request("POST", this.serverPath(server, `projects/${versionId}`));
+  }
+
+  // Schedules
+
+  async listSchedules(server: string): Promise<ScheduleAttributes[]> {
+    const { data } = await this.request<{ data: Array<{ attributes: ScheduleAttributes }> }>(
+      "GET",
+      this.serverPath(server, "schedules"),
+    );
+    return data.map((d) => d.attributes);
+  }
+
+  /** Creates a schedule and then its tasks in order; tasks run in that order when the schedule fires. */
+  async createSchedule(server: string, schedule: NewSchedule, tasks: NewScheduleTask[]): Promise<ScheduleAttributes> {
+    const { attributes } = await this.request<{ attributes: ScheduleAttributes }>(
+      "POST",
+      this.serverPath(server, "schedules"),
+      schedule,
+    );
+    for (const [i, task] of tasks.entries()) {
+      try {
+        await this.request("POST", this.serverPath(server, `schedules/${attributes.id}/tasks`), {
+          ...task,
+          sequence_id: i + 1,
+        });
+      } catch (err) {
+        throw new Error(
+          `Created schedule ${attributes.id} but adding task ${i + 1} failed, so it has only ${i} task(s): ${(err as Error).message}`,
+        );
+      }
+    }
+    return attributes;
+  }
+
+  async deleteSchedule(server: string, scheduleId: number): Promise<void> {
+    await this.send("DELETE", this.serverPath(server, `schedules/${scheduleId}`));
+  }
+
+  listServers(): Promise<{ data: Array<{ attributes: ServerAttributes }> }> {
+    return this.request("GET", "/api/client?per_page=100");
+  }
+
+  getServer(server: string): Promise<{ attributes: ServerAttributes }> {
+    return this.request("GET", `/api/client/servers/${encodeURIComponent(server)}`);
+  }
+
+  getResources(server: string): Promise<{ attributes: ResourceAttributes }> {
+    return this.request("GET", `/api/client/servers/${encodeURIComponent(server)}/resources`);
+  }
+
+  async setPower(server: string, signal: PowerSignal): Promise<void> {
+    await this.request("POST", `/api/client/servers/${encodeURIComponent(server)}/power`, { signal });
+  }
+
+  async sendCommand(server: string, command: string): Promise<void> {
+    await this.request("POST", `/api/client/servers/${encodeURIComponent(server)}/command`, { command });
+  }
+
+  /**
+   * Opens the server's console websocket on the node daemon (Pterodactyl Wings protocol),
+   * optionally replays recent history and runs a command, and collects console lines for waitMs.
+   */
+  async captureConsole(server: string, options: ConsoleOptions): Promise<ConsoleCapture> {
+    const { data } = await this.request<{ data: { token: string; socket: string } }>(
+      "GET",
+      `/api/client/servers/${encodeURIComponent(server)}/websocket`,
+    );
+    let socketUrl = data.socket;
+    // PebbleHost's API spec shows the socket as a template with %s in place of the server UUID.
+    if (socketUrl.includes("%s")) {
+      const { attributes } = await this.getServer(server);
+      socketUrl = socketUrl.replace("%s", attributes.uuid);
+    }
+
+    return new Promise<ConsoleCapture>((resolve, reject) => {
+      const lines: string[] = [];
+      let state: string | null = null;
+      let settled = false;
+      let listenTimer: NodeJS.Timeout | undefined;
+
+      // The daemon only accepts connections whose Origin is the panel.
+      const ws = new WebSocket(socketUrl, {
+        headers: { Origin: this.config.panelUrl, "User-Agent": USER_AGENT },
+      });
+
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(connectTimer);
+        clearTimeout(listenTimer);
+        ws.removeAllListeners();
+        ws.on("error", () => {});
+        ws.close();
+        if (error) reject(error);
+        else resolve({ state, lines: lines.slice(-options.maxLines) });
+      };
+
+      const connectTimer = setTimeout(
+        () => finish(new Error("Timed out connecting to the server console websocket.")),
+        15_000,
+      );
+
+      ws.on("open", () => ws.send(JSON.stringify({ event: "auth", args: [data.token] })));
+      ws.on("unexpected-response", (_req, res) =>
+        finish(new Error(`Console websocket rejected the connection with HTTP ${res.statusCode}.`)),
+      );
+      ws.on("error", (err) => finish(new Error(`Console websocket error: ${err.message}`)));
+      // If the daemon closes the socket after we authenticated, return what was captured so far.
+      ws.on("close", () =>
+        finish(listenTimer ? undefined : new Error("Console websocket closed before authenticating.")),
+      );
+
+      ws.on("message", (raw) => {
+        let message: { event?: string; args?: unknown[] };
+        try {
+          message = JSON.parse(raw.toString());
+        } catch {
+          return;
+        }
+        const arg = typeof message.args?.[0] === "string" ? (message.args[0] as string) : "";
+        switch (message.event) {
+          case "auth success":
+            clearTimeout(connectTimer);
+            if (options.history) ws.send(JSON.stringify({ event: "send logs", args: [null] }));
+            listenTimer = setTimeout(() => finish(), options.waitMs);
+            if (options.command !== undefined) {
+              this.sendCommand(server, options.command).catch((err: Error) => finish(err));
+            }
+            break;
+          case "status":
+            state = arg;
+            break;
+          case "console output":
+            lines.push(...cleanConsoleLine(arg).split("\n"));
+            break;
+          case "daemon message":
+            lines.push(`[daemon] ${cleanConsoleLine(arg)}`);
+            break;
+          case "daemon error":
+            lines.push(`[daemon error] ${cleanConsoleLine(arg)}`);
+            break;
+          case "jwt error":
+          case "token expired":
+            finish(new Error(`Console websocket authentication failed (${message.event}${arg ? `: ${arg}` : ""}).`));
+            break;
+        }
+      });
+    });
+  }
+}
+
+export interface ServerAttributes {
+  identifier: string;
+  uuid: string;
+  name: string;
+  description?: string | null;
+  server_owner?: boolean;
+  egg_name?: string | null;
+  status?: string | null;
+  status_reason?: string | null;
+  is_transferring?: boolean;
+  is_node_under_maintenance?: boolean;
+  subdomain?: string | null;
+  limits?: { memory?: number; disk?: number; cpu?: number };
+  node?: { name?: string; location?: string; status_link?: string };
+  relationships?: {
+    allocations?: {
+      data?: Array<{ attributes: { ip: string; ip_alias?: string | null; port: number; is_default?: boolean } }>;
+    };
+  };
+}
+
+export interface ResourceAttributes {
+  state: string;
+  status?: string | null;
+  resources: {
+    memory_bytes: number;
+    cpu_absolute: number;
+    disk_bytes: number;
+    network_rx_bytes: number;
+    network_tx_bytes: number;
+    uptime: number;
+  };
+}
+
+interface FileAttributes {
+  name: string;
+  modified?: string | null;
+  size?: number | string | null;
+  mime?: string | null;
+  mimetype?: string | null;
+  is_file?: boolean;
+}
+
+export interface FileEntry {
+  name: string;
+  type: "file" | "directory";
+  size: number | null;
+  modified: string | null;
+}
+
+export interface BackupAttributes {
+  id: number | string | null;
+  uuid: string;
+  name: string | null;
+  type?: string | null;
+  is_successful: boolean;
+  is_locked: boolean;
+  is_exported: boolean;
+  restore_fee?: unknown;
+  bytes: number;
+  created_at: string | null;
+  completed_at: string | null;
+}
+
+export interface StartupVariable {
+  name: string;
+  description: string;
+  env_variable: string;
+  dropdown_options?: unknown[];
+  default_value: string | null;
+  server_value: string | null;
+  is_editable: boolean;
+  rules: string;
+}
+
+export interface ProjectAttributes {
+  id: number | string | null;
+  name: string;
+  description?: string | null;
+  relationships?: { versions?: { data?: Array<{ attributes: Record<string, unknown> }> } };
+}
+
+export interface NewSchedule {
+  name: string;
+  is_active: boolean;
+  minute: string;
+  hour: string;
+  day_of_month: string;
+  month: string;
+  day_of_week: string;
+}
+
+export interface NewScheduleTask {
+  action: "command" | "power";
+  payload: string;
+  time_offset: number;
+  continue_on_failure: boolean;
+}
+
+export interface ScheduleAttributes {
+  id: number;
+  name: string;
+  cron: { minute: string; hour: string; day_of_month: string; month: string; day_of_week: string };
+  is_active: boolean;
+  only_when_online?: boolean;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  relationships?: { tasks?: { data?: Array<{ attributes: Record<string, unknown> }> } };
+}
+
+/** Paths are relative to the server's root directory; a leading slash is accepted. */
+function relative(path: string): string {
+  return path.replace(/^\/+/, "");
+}
+
+/** Splits "plugins/x.zip" into { dir: "plugins", name: "x.zip" }; a file at the root has dir "". */
+function splitPath(path: string): { dir: string; name: string } {
+  const clean = relative(path).replace(/\/+$/, "");
+  const i = clean.lastIndexOf("/");
+  return { dir: i < 0 ? "" : clean.slice(0, i), name: clean.slice(i + 1) };
+}
+
+function describeError(status: number, body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { errors?: Array<{ code?: string; detail?: string }>; message?: string };
+    if (parsed.errors?.length) {
+      return `HTTP ${status} ${parsed.errors.map((e) => [e.code, e.detail].filter(Boolean).join(": ")).join("; ")}`;
+    }
+    if (parsed.message) return `HTTP ${status}: ${parsed.message}`;
+  } catch {
+    // Not JSON, e.g. a Cloudflare page.
+  }
+  return `HTTP ${status}${body ? `: ${body.slice(0, 200)}` : ""}`;
+}

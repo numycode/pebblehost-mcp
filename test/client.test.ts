@@ -1,0 +1,238 @@
+// Runs the client against a fake PebbleHost panel and a fake Wings console websocket.
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, test } from "node:test";
+import { WebSocketServer } from "ws";
+import { PebbleHostClient } from "../src/pebblehost.js";
+
+const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
+const KEY = "test-key";
+const TOKEN = "jwt-token";
+
+let panelUrl = "";
+let running = true;
+const commands: string[] = [];
+const sockets = new Set<(line: string) => void>();
+const wsOrigins: string[] = [];
+const files = new Map<string, string>();
+const writes: Array<{ contentType: string }> = [];
+const calls: Array<{ method: string; path: string; body?: any }> = [];
+const uploads: Array<{ directory: string | null; name: string; content: string }> = [];
+const backups = [
+  { id: 11, uuid: "aaaaaaaa-0000-0000-0000-000000000011", name: "old", is_exported: false },
+  { id: 12, uuid: "bbbbbbbb-0000-0000-0000-000000000012", name: "new", is_exported: true },
+];
+
+const http = createServer(async (req, res) => {
+  const json = (status: number, body?: unknown) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(body === undefined ? undefined : JSON.stringify(body));
+  };
+  const url0 = new URL(req.url ?? "", panelUrl);
+  // The signed upload URL is authorized by its token, not the API key.
+  if (url0.pathname === "/upload" && url0.searchParams.get("token") === "signed") {
+    const form = await new Response(Buffer.from(await body(req, true)), {
+      headers: { "Content-Type": req.headers["content-type"] ?? "" },
+    }).formData();
+    const file = form.get("files") as File;
+    uploads.push({ directory: url0.searchParams.get("directory"), name: file.name, content: await file.text() });
+    return json(200);
+  }
+  if (req.headers.authorization !== `Bearer ${KEY}`) return json(401, { errors: [{ code: "AuthenticationException", status: "401", detail: "Unauthenticated." }] });
+  if (req.url === "/api/client/servers/5f1680e2/websocket") {
+    // Like PebbleHost's spec example: a %s placeholder instead of the UUID.
+    return json(200, { data: { token: TOKEN, socket: `${panelUrl.replace("http", "ws")}/api/servers/%s/ws` } });
+  }
+  const url = new URL(req.url ?? "", panelUrl);
+  if (url.pathname === "/api/client/servers/5f1680e2/files/contents") {
+    const file = files.get(url.searchParams.get("file") ?? "");
+    if (file === undefined) return json(404, { errors: [{ code: "NotFoundHttpException", status: "404", detail: "File not found." }] });
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    return res.end(file);
+  }
+  if (url.pathname === "/api/client/servers/5f1680e2/files/write" && req.method === "POST") {
+    writes.push({ contentType: req.headers["content-type"] ?? "" });
+    files.set(url.searchParams.get("file") ?? "", await body(req));
+    return json(204);
+  }
+  const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
+  if (["files/upload", "files/compress", "files/extract"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
+    const raw = req.method === "GET" ? "" : await body(req);
+    calls.push({ method: req.method ?? "", path: rest, body: raw ? JSON.parse(raw) : undefined });
+    if (rest === "files/upload") return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/upload?token=signed` } });
+    if (rest === "backups" && req.method === "GET") return json(200, { object: "list", data: backups.map((attributes) => ({ object: "backup", attributes })) });
+    if (rest === "schedules" && req.method === "POST") return json(200, { attributes: { id: 78, name: "x" } });
+    if (rest.endsWith("/download")) return json(200, { attributes: { url: "https://dl.example/backup.tar.gz" } });
+    return json(204);
+  }
+  if (req.url === "/api/client/servers/5f1680e2") return json(200, { attributes: { identifier: "5f1680e2", uuid: UUID, name: "test" } });
+  if (req.url === "/api/client/servers/5f1680e2/command" && req.method === "POST") {
+    if (!running) return json(400, { errors: [{ code: "ServerOfflineException", status: "400", detail: "Server is offline." }] });
+    const { command } = JSON.parse(await body(req));
+    commands.push(command);
+    // The game answers on the console, after the request returns.
+    setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
+    return json(204);
+  }
+  json(404, { errors: [{ code: "NotFound", status: "404", detail: req.url }] });
+});
+
+const wss = new WebSocketServer({ server: http, path: `/api/servers/${UUID}/ws` });
+wss.on("connection", (ws, req) => {
+  wsOrigins.push(req.headers.origin ?? "");
+  let authed = false;
+  const send = (event: string, args: string[] = []) => ws.send(JSON.stringify({ event, args }));
+  const output = (line: string) => send("console output", [line]);
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.event === "auth") {
+      if (msg.args[0] !== TOKEN) return send("jwt error", ["bad token"]);
+      authed = true;
+      send("auth success");
+      send("status", [running ? "running" : "offline"]);
+      sockets.add(output);
+      ws.on("close", () => sockets.delete(output));
+    } else if (msg.event === "send logs" && authed && running) {
+      for (let i = 1; i <= 5; i++) output(`\u001b[33m[11:59:5${i} INFO]: history ${i}\u001b[0m\r`);
+    }
+  });
+});
+
+function body(req: IncomingMessage): Promise<string>;
+function body(req: IncomingMessage, binary: true): Promise<Buffer>;
+function body(req: IncomingMessage, binary = false): Promise<string | Buffer> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => resolve(binary ? Buffer.concat(chunks) : Buffer.concat(chunks).toString()));
+  });
+}
+
+let client: PebbleHostClient;
+before(async () => {
+  await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+  panelUrl = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  client = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false });
+});
+after(() => {
+  wss.close();
+  http.close();
+});
+
+test("reads recent console history, cleaned and limited to the newest lines", async () => {
+  running = true;
+  const capture = await client.captureConsole("5f1680e2", { history: true, waitMs: 300, maxLines: 3 });
+  assert.equal(capture.state, "running");
+  assert.deepEqual(capture.lines, ["[11:59:53 INFO]: history 3", "[11:59:54 INFO]: history 4", "[11:59:55 INFO]: history 5"]);
+  assert.equal(wsOrigins.at(-1), panelUrl);
+});
+
+test("a command's output is captured without replaying history", async () => {
+  running = true;
+  const capture = await client.captureConsole("5f1680e2", { command: "list", history: false, waitMs: 300, maxLines: 100 });
+  assert.deepEqual(commands, ["list"]);
+  assert.deepEqual(capture.lines, ["[12:00:01 INFO]: ran list"]);
+});
+
+test("a command to an offline server fails with the panel's reason", async () => {
+  running = false;
+  await assert.rejects(
+    client.captureConsole("5f1680e2", { command: "list", history: false, waitMs: 300, maxLines: 100 }),
+    /HTTP 400 ServerOfflineException: Server is offline\./,
+  );
+});
+
+test("edit_file replaces one exact match and writes the file back as raw text", async () => {
+  files.set("server.properties", "motd=Old $ server\nmax-players=20\npvp=true\n");
+  const count = await client.editFile("5f1680e2", "server.properties", "max-players=20", "max-players=$&50");
+  assert.equal(count, 1);
+  assert.equal(files.get("server.properties"), "motd=Old $ server\nmax-players=$&50\npvp=true\n");
+  assert.match(writes.at(-1)!.contentType, /^text\/plain/);
+});
+
+test("edit_file writes nothing when the text is missing or ambiguous", async () => {
+  const original = "a: true\nb: true\n";
+  files.set("config.yml", original);
+  const before = writes.length;
+  await assert.rejects(client.editFile("5f1680e2", "config.yml", "c: true", "c: false"), /not found/);
+  await assert.rejects(client.editFile("5f1680e2", "config.yml", ": true", ": false"), /appears 2 times/);
+  assert.equal(writes.length, before);
+  assert.equal(files.get("config.yml"), original);
+
+  assert.equal(await client.editFile("5f1680e2", "config.yml", ": true", ": false", true), 2);
+  assert.equal(files.get("config.yml"), "a: false\nb: false\n");
+});
+
+test("reading a binary file fails instead of returning garbage", async () => {
+  files.set("plugins/x.jar", "PK\u0003\u0004\u0000\u0000");
+  await assert.rejects(client.readFile("5f1680e2", "plugins/x.jar"), /binary file/);
+});
+
+test("tools are limited to the configured server unless all servers are allowed", () => {
+  assert.equal(client.resolveServer(), "5f1680e2");
+  assert.equal(client.resolveServer(UUID), "5f1680e2");
+  assert.throws(() => client.resolveServer("9e306344"), /limited to server 5f1680e2/);
+  assert.throws(() => client.resolveServer("9e306344-84ae-4a40-82cf-4229633d952b"), /limited/);
+
+  const open = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: true });
+  assert.equal(open.resolveServer("9e306344"), "9e306344");
+  const unset = new PebbleHostClient({ apiKey: KEY, panelUrl, allowAllServers: false });
+  assert.throws(() => unset.resolveServer("5f1680e2"), /PEBBLEHOST_SERVER_ID is not set/);
+});
+
+test("a local file uploads as multipart to the signed URL, into the requested folder", async () => {
+  await client.uploadFile("5f1680e2", "LuckPerms.jar", new TextEncoder().encode("jar-bytes"), "plugins");
+  assert.deepEqual(uploads.at(-1), { directory: "/plugins", name: "LuckPerms.jar", content: "jar-bytes" });
+});
+
+test("archives are created and extracted relative to their own folder", async () => {
+  calls.length = 0;
+  await client.compressFiles("5f1680e2", ["plugins/LuckPerms", "/plugins/ViaVersion.jar"]);
+  await client.extractArchive("5f1680e2", "plugins/pack.zip");
+  await client.extractArchive("5f1680e2", "world.zip");
+  assert.deepEqual(calls.map((c) => c.body), [
+    { root: "/plugins", files: ["LuckPerms", "ViaVersion.jar"] },
+    { root: "/plugins", file: "pack.zip" },
+    { root: "/", file: "world.zip" },
+  ]);
+  await assert.rejects(client.compressFiles("5f1680e2", ["plugins/a.jar", "config/b.yml"]), /same folder/);
+});
+
+test("backup links export first, and restore/delete target the backup's UUID", async () => {
+  calls.length = 0;
+  assert.equal(await client.backupDownloadUrl("5f1680e2", "11"), null);
+  assert.equal(await client.backupDownloadUrl("5f1680e2", backups[1].uuid), "https://dl.example/backup.tar.gz");
+  await client.restoreBackup("5f1680e2", "12");
+  await client.deleteBackup("5f1680e2", "11");
+  await assert.rejects(client.deleteBackup("5f1680e2", "99"), /No backup 99/);
+  assert.deepEqual(
+    calls.filter((c) => c.method !== "GET" || c.path !== "backups").map((c) => `${c.method} ${c.path}`),
+    [
+      `POST backups/${backups[0].uuid}/export`,
+      `GET backups/${backups[1].uuid}/download`,
+      `POST backups/${backups[1].uuid}/restore`,
+      `DELETE backups/${backups[0].uuid}`,
+    ],
+  );
+});
+
+test("a new schedule gets its steps in order", async () => {
+  calls.length = 0;
+  const step = { time_offset: 0, continue_on_failure: false };
+  await client.createSchedule(
+    "5f1680e2",
+    { name: "Daily restart", is_active: true, minute: "0", hour: "4", day_of_month: "*", month: "*", day_of_week: "*" },
+    [
+      { ...step, action: "command", payload: "say Restarting" },
+      { ...step, action: "power", payload: "restart", time_offset: 60 },
+    ],
+  );
+  assert.deepEqual(
+    calls.slice(1).map((c) => [c.path, c.body.sequence_id, c.body.payload, c.body.time_offset]),
+    [
+      ["schedules/78/tasks", 1, "say Restarting", 0],
+      ["schedules/78/tasks", 2, "restart", 60],
+    ],
+  );
+});
