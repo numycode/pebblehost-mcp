@@ -155,6 +155,89 @@ Add this to `claude_desktop_config.json` (Settings → Developer → Edit Config
 }
 ```
 
+## Remote connector for claude.ai (Streamable HTTP)
+
+With `MCP_TRANSPORT=http` the server speaks MCP's Streamable HTTP transport at `/mcp` instead of stdio, so claude.ai (web, Desktop, and mobile) can use it as a custom connector. The PebbleHost API key stays in the server's environment; Claude never sees it.
+
+### How sign-in works
+
+The server is its own OAuth 2.1 authorization server, built for one owner:
+
+- **One pre-configured client.** You choose a client ID and secret and enter both in claude.ai under "Use your own OAuth client". Dynamic client registration is off and public clients (no secret) are refused, so nobody else can register a client.
+- **Owner password.** When you click Connect in claude.ai, the server shows a sign-in page that asks for `MCP_OWNER_PASSWORD`. Only then does it issue an authorization code (S256 PKCE required, single use, 5 minutes) to `https://claude.ai/api/mcp/auth_callback`.
+- **Tokens.** Access tokens last 1 hour and refresh tokens 30 days. They are HMAC-signed and bound to this server's `/mcp` URL, so they survive restarts. Changing the client secret or the owner password revokes every token.
+- **Every `/mcp` request needs a valid access token.** Without one the server answers `401` with a `WWW-Authenticate` header pointing at its OAuth metadata, which is how Claude starts sign-in.
+
+### HTTP configuration
+
+These are in addition to the `PEBBLEHOST_*` variables above.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `MCP_TRANSPORT` | Yes | `http`. Defaults to `stdio`. The Docker image sets it. |
+| `MCP_PUBLIC_URL` | Yes | Public HTTPS origin, no path, such as `https://mcp.example.com`. The connector URL is this plus `/mcp`. |
+| `MCP_OAUTH_CLIENT_ID` | Yes | Any client ID you choose, such as `claude`. |
+| `MCP_OAUTH_CLIENT_SECRET` | Yes | At least 32 characters. Generate with `openssl rand -base64 48`. |
+| `MCP_OWNER_PASSWORD` | Yes | At least 12 characters; asked for on the sign-in page. Use a long random one. |
+| `HOST`, `PORT` | No | Listen address. Default `127.0.0.1:3000`; the Docker image uses `0.0.0.0:3000`. |
+
+### Run it with Docker behind a Cloudflare Tunnel
+
+These steps are for a Linux machine at home (such as Fedora) with Docker. The tunnel makes an outbound connection to Cloudflare, so no router ports are opened and the container publishes no ports.
+
+1. **Build the image** in a clone of this repository:
+
+   ```sh
+   docker build -t pebblehost-mcp .
+   ```
+
+2. **Write an env file outside the repository**, readable only by you:
+
+   ```sh
+   mkdir -p ~/.config/pebblehost-mcp
+   install -m 600 /dev/null ~/.config/pebblehost-mcp/env
+   ```
+
+   Then fill it in:
+
+   ```ini
+   PEBBLEHOST_API_KEY=...
+   PEBBLEHOST_SERVER_ID=...
+   MCP_PUBLIC_URL=https://mcp.example.com
+   MCP_OAUTH_CLIENT_ID=claude
+   MCP_OAUTH_CLIENT_SECRET=...
+   MCP_OWNER_PASSWORD=...
+   ```
+
+3. **Create the tunnel** in the Cloudflare dashboard (Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared). Copy its token. Add a public hostname, such as `mcp.example.com`, with service `http://pebblehost-mcp:3000`.
+
+4. **Run the server and `cloudflared` on one Docker network:**
+
+   ```sh
+   docker network create mcp
+   docker run -d --name pebblehost-mcp --network mcp --restart unless-stopped \
+     --env-file ~/.config/pebblehost-mcp/env pebblehost-mcp
+   docker run -d --name cloudflared --network mcp --restart unless-stopped \
+     cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <tunnel-token>
+   ```
+
+5. **Check it:** `curl -i https://mcp.example.com/mcp -X POST` should return `401` with a `WWW-Authenticate: Bearer ... resource_metadata=...` header.
+
+Notes:
+
+- Don't put Cloudflare Access, Bot Fight Mode, or a WAF challenge in front of this hostname. Claude connects from Anthropic's servers (`160.79.104.0/21`) and can't pass a browser challenge. The OAuth sign-in protects it instead. If you add WAF rules, allow that range.
+- Rate limits use the client IP from `cloudflared`'s `X-Forwarded-For`, which the server trusts only from private and loopback addresses.
+- To revoke Claude's access, change `MCP_OAUTH_CLIENT_SECRET` or `MCP_OWNER_PASSWORD` and restart the container.
+
+### Add it in claude.ai
+
+1. Open **Settings → Connectors** (for a Team or Enterprise plan, an Owner uses **Organization settings → Connectors**). Click **Add custom connector**.
+2. Enter a name and the URL `https://mcp.example.com/mcp`.
+3. Under **Advanced** (or the authentication step), choose **Use your own OAuth client** and enter the client ID and client secret from the env file.
+4. Click **Add**, then **Connect**. A page from your server asks for the owner password; enter it and click **Approve**. Claude returns to the connector page, connected.
+
+The connector works the same in Claude Desktop and mobile once added. Claude Code can keep using the stdio setup above.
+
 ## How it works
 
 PebbleHost's current game panel exposes a Pterodactyl-style Client API at `https://panel.pebblehost.com/api/client`, documented in PebbleHost's OpenAPI spec at [api.pebblehost.com](https://api.pebblehost.com/) ([`api.yaml`](https://api.pebblehost.com/api.yaml)). Requests authenticate with `Authorization: Bearer <API key>`. Each tool maps to endpoints under `/api/client/servers/{server}/`: `resources`, `power`, `command`, `files/*`, `backups/*`, `startup/*`, `projects/*`, and `schedules/*`.
@@ -168,5 +251,5 @@ The older PebbleHost knowledge base article about a Multicraft-based "Game Panel
 ## Development
 
 ```sh
-npm test   # builds, then runs the tests against a fake panel and console websocket
+npm test   # builds, then runs the tests against a fake panel and console websocket, and the HTTP transport's OAuth flow
 ```

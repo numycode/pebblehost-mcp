@@ -1,7 +1,7 @@
 import WebSocket from "ws";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
-const USER_AGENT = "pebblehost-mcp/0.2.0";
+const USER_AGENT = "pebblehost-mcp/0.3.0";
 
 export interface Config {
   apiKey: string;
