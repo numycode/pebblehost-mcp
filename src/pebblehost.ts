@@ -76,12 +76,83 @@ interface ConsoleOptions {
 // Strips ANSI escape sequences (colors, cursor moves) that Minecraft and the daemon put in console lines.
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
 
+const LATEST_LOG = "logs/latest.log";
+
+/** The command a console line echoes ("> list", or "... issued server command: /list"), lowercased, if any. */
+function echoedCommand(line: string): string | undefined {
+  const m = /^(?:\[[^\]]*\]:?\s*)*>\s*(\S.*)$/.exec(line) ?? /issued server command: \/?(\S.*)$/.exec(line);
+  return m?.[1].trim().toLowerCase();
+}
+
+/**
+ * Keeps the lines that belong to command: after its own echo if the console shows one, and before
+ * the echo of any other command (such as a scheduled task or a player's command).
+ */
+export function ownCommandLines(lines: string[], command: string): string[] {
+  const own = command.trim().toLowerCase();
+  const ownEcho = lines.findIndex((l) => echoedCommand(l) === own);
+  const rest = ownEcho < 0 ? lines : lines.slice(ownEcho + 1);
+  const next = rest.findIndex((l) => {
+    const echoed = echoedCommand(l);
+    return echoed !== undefined && echoed !== own;
+  });
+  return next < 0 ? rest : rest.slice(0, next);
+}
+
 export function cleanConsoleLine(line: string): string {
   return line.replace(ANSI, "").replace(/\r/g, "");
 }
 
 export class PebbleHostClient {
+  /** Per server, the tail of the queue of console operations; see withConsoleLock. */
+  private readonly consoleQueues = new Map<string, Promise<void>>();
+
   constructor(private readonly config: Config) {}
+
+  /**
+   * Runs fn when no other console operation on this server is running, so a command's output can't
+   * mix with another's. Operations queue in order; the lock is released however fn ends.
+   */
+  async withConsoleLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
+    // The 8-character identifier prefixes the UUID, so both name the same queue.
+    const key = server.toLowerCase().slice(0, 8);
+    const previous = this.consoleQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(fn);
+    const done = run.then(
+      () => {},
+      () => {},
+    );
+    this.consoleQueues.set(key, done);
+    try {
+      return await run;
+    } finally {
+      if (this.consoleQueues.get(key) === done) this.consoleQueues.delete(key);
+    }
+  }
+
+  /**
+   * Runs a console command under the console lock and returns only its own output: console lines
+   * printed after it was sent, cut at another command's echo. With logFallback, when the console
+   * shows nothing, returns the lines logs/latest.log gained while the command ran instead.
+   */
+  async runConsoleCommand(
+    server: string,
+    command: string,
+    { waitMs, maxLines, logFallback = false }: { waitMs: number; maxLines: number; logFallback?: boolean },
+  ): Promise<{ lines: string[]; source: "console" | "log" | "none" }> {
+    return this.withConsoleLock(server, async () => {
+      const before = logFallback ? await this.readText(server, LATEST_LOG).catch(() => undefined) : undefined;
+      const capture = await this.captureConsole(server, { command, history: false, waitMs, maxLines });
+      if (capture.lines.length) return { lines: capture.lines, source: "console" };
+      if (before === undefined) return { lines: [], source: "none" };
+      const after = await this.readText(server, LATEST_LOG).catch(() => undefined);
+      // A rotated log no longer starts with what was there before, so its new lines can't be told apart.
+      if (after === undefined || !after.startsWith(before)) return { lines: [], source: "none" };
+      const added = after.slice(before.length).split("\n").map(cleanConsoleLine).filter((l) => l.trim());
+      const lines = ownCommandLines(added, command).slice(-maxLines).map(redactSecrets);
+      return { lines, source: lines.length ? "log" : "none" };
+    });
+  }
 
   /** Whether PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES is set. */
   get allowsJarsAndArchives(): boolean {
@@ -136,6 +207,8 @@ export class PebbleHostClient {
         ...(contentType ? { "Content-Type": contentType } : {}),
       },
       body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
+      // A hung request would hold the console lock, so every request has a deadline.
+      signal: AbortSignal.timeout(5 * 60_000),
     });
     const text = await res.text();
     if (!res.ok) throw new Error(`PebbleHost API ${method} ${path} failed: ${describeError(res.status, text)}`);
@@ -483,7 +556,10 @@ export class PebbleHostClient {
         ws.on("error", () => {});
         ws.close();
         if (error) reject(error);
-        else resolve({ state, lines: lines.slice(-options.maxLines).map(redactSecrets) });
+        else {
+          const own = options.command === undefined ? lines : ownCommandLines(lines, options.command);
+          resolve({ state, lines: own.slice(-options.maxLines).map(redactSecrets) });
+        }
       };
 
       const connectTimer = setTimeout(

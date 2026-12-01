@@ -4,21 +4,20 @@ import { z } from "zod";
 import { luckperms } from "../guard.js";
 import { DESTRUCTIVE, serverArg, text, type ToolContext } from "./shared.js";
 
-const LOG_TAIL_LINES = 30;
-
 const groupArg = z.string().describe('LuckPerms group name, such as "default" or "builder": 1-36 of a-z, 0-9, _ and -.');
 const nodeArg = z.string().describe('Permission node, such as "essentials.home". Wildcards, luckperms.*, group.*, and op nodes are refused.');
 const worldArg = z.string().optional().describe("Only in this world (the world=NAME context). Omit for every world.");
 
 export function registerLuckPermsTools({ server, client }: ToolContext) {
-  /** Runs one LuckPerms command and returns its console output, or the end of logs/latest.log if none came back. */
+  /**
+   * Runs one LuckPerms command, one console command at a time per server, and returns only its own
+   * output: from the console, or else the lines logs/latest.log gained while it ran.
+   */
   async function run(arg: string | undefined, command: string) {
     const id = client.resolveServer(arg);
-    const capture = await client.captureConsole(id, { command, history: false, waitMs: 3000, maxLines: 200 });
-    if (capture.lines.length) return text(`> ${command}\n${capture.lines.join("\n")}`);
-    const log = await client.readFile(id, "logs/latest.log");
-    const tail = log.split("\n").slice(-LOG_TAIL_LINES).join("\n");
-    return text(`> ${command}\nNo console output came back; the last ${LOG_TAIL_LINES} lines of logs/latest.log:\n${tail}`);
+    const { lines, source } = await client.runConsoleCommand(id, command, { waitMs: 3000, maxLines: 200, logFallback: true });
+    if (source === "log") return text(`> ${command}\nNo console output came back; from logs/latest.log:\n${lines.join("\n")}`);
+    return text(`> ${command}\n${lines.join("\n") || "(no output in the console or logs/latest.log within 3 seconds)"}`);
   }
 
   server.registerTool(

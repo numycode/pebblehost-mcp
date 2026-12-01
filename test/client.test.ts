@@ -6,7 +6,7 @@ import { after, before, test } from "node:test";
 import { WebSocketServer } from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { PebbleHostClient } from "../src/pebblehost.js";
+import { ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
 import { createMcpServer } from "../src/server.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
@@ -77,7 +77,9 @@ const http = createServer(async (req, res) => {
     const { command } = JSON.parse(await body(req));
     commands.push(command);
     // The game answers on the console, after the request returns.
-    if (!silent) setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
+    // Silent: the output only reaches logs/latest.log, as the fallback expects.
+    if (silent) files.set("logs/latest.log", `${files.get("logs/latest.log") ?? ""}[12:00:02 INFO]: ran ${command}\n`);
+    else setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
     return json(204);
   }
   json(404, { errors: [{ code: "NotFound", status: "404", detail: req.url }] });
@@ -330,9 +332,13 @@ test("no tool can send a raw console command, and the lp_* tools send only the c
 
   // With no console output, the end of logs/latest.log is returned instead.
   silent = true;
-  files.set("logs/latest.log", "old line\n[12:00:02 INFO]: builder has worldedit.wand set to true\n");
+  files.set("logs/latest.log", "old line\n[11:00:00 INFO]: ran list\n");
   const check = await mcp.callTool({ name: "lp_group_permission_check", arguments: { group: "builder", node: "worldedit.wand" } });
-  assert.match((check.content as Array<{ text: string }>)[0].text, /No console output came back[\s\S]*builder has worldedit\.wand set to true/);
+  assert.equal(
+    (check.content as Array<{ text: string }>)[0].text,
+    "> lp group builder permission check worldedit.wand\nNo console output came back; from logs/latest.log:\n[12:00:02 INFO]: ran lp group builder permission check worldedit.wand",
+    "only the lines the log gained while the command ran",
+  );
   silent = false;
   await mcp.close();
 });
@@ -485,4 +491,69 @@ test("secret files are never read or changed, and secret values are redacted fro
   silent = false;
   const capture = await client.captureConsole("5f1680e2", { command: "say token: abc123", history: false, waitMs: 300, maxLines: 10 });
   assert.deepEqual(capture.lines, ["[12:00:01 INFO]: ran say token: [redacted]"]);
+});
+
+test("console tools run one at a time per server, and each returns only its own command's output", async () => {
+  running = true;
+  silent = false;
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(client).connect(serverSide);
+  const mcp = new Client({ name: "test", version: "0" });
+  await mcp.connect(clientSide);
+  const out = (r: Awaited<ReturnType<typeof mcp.callTool>>) => (r.content as Array<{ text: string }>)[0].text;
+
+  commands.length = 0;
+  const [groups, players] = await Promise.all([
+    mcp.callTool({ name: "lp_list_groups", arguments: {} }),
+    mcp.callTool({ name: "list_players", arguments: {} }),
+  ]);
+  assert.equal(out(groups), "> lp listgroups\n[12:00:01 INFO]: ran lp listgroups");
+  assert.equal(out(players), "[12:00:01 INFO]: ran list");
+  assert.deepEqual(commands, ["lp listgroups", "list"]);
+
+  // A failed command releases the lock: the next one runs.
+  running = false;
+  const failed = await mcp.callTool({ name: "list_players", arguments: {} });
+  assert.equal(failed.isError, true);
+  running = true;
+  assert.equal(out(await mcp.callTool({ name: "list_players", arguments: {} })), "[12:00:01 INFO]: ran list");
+
+  // The log fallback, run twice at once, also keeps each command's lines apart.
+  silent = true;
+  files.set("logs/latest.log", "");
+  const [a, b] = await Promise.all([
+    mcp.callTool({ name: "lp_group_info", arguments: { group: "builder" } }),
+    mcp.callTool({ name: "lp_group_info", arguments: { group: "default" } }),
+  ]);
+  assert.match(out(a), /from logs\/latest\.log:\n\[12:00:02 INFO\]: ran lp group builder info$/);
+  assert.match(out(b), /from logs\/latest\.log:\n\[12:00:02 INFO\]: ran lp group default info$/);
+  silent = false;
+  await mcp.close();
+});
+
+test("the console lock queues per server and releases on errors", async () => {
+  const order: string[] = [];
+  const slow = (name: string, ms: number, fail = false) => async () => {
+    order.push(`${name} start`);
+    await new Promise((r) => setTimeout(r, ms));
+    order.push(`${name} end`);
+    if (fail) throw new Error(`${name} failed`);
+    return name;
+  };
+  const results = await Promise.allSettled([
+    client.withConsoleLock("5f1680e2", slow("a", 30, true)),
+    client.withConsoleLock(UUID, slow("b", 10)),
+    client.withConsoleLock("9e306344", slow("other", 5)),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), ["rejected", "fulfilled", "fulfilled"]);
+  // a and b share a queue (identifier and UUID name the same server); another server doesn't wait.
+  assert.ok(order.indexOf("b start") > order.indexOf("a end"));
+  assert.ok(order.indexOf("other start") < order.indexOf("a end"));
+});
+
+test("a command's output starts after its own echo and stops at another command's echo", () => {
+  assert.deepEqual(ownCommandLines(["x", "> lp listgroups", "Groups: default", "> list", "There are 0 players"], "lp listgroups"), ["Groups: default"]);
+  assert.deepEqual(ownCommandLines(["Groups: default", "[12:00:00 INFO]: Steve issued server command: /spawn", "Teleporting"], "lp listgroups"), ["Groups: default"]);
+  assert.deepEqual(ownCommandLines(["a", "b"], "list"), ["a", "b"]);
+  assert.deepEqual(ownCommandLines(["[12:00:00 INFO]: <Steve> > hi", "b"], "list"), ["[12:00:00 INFO]: <Steve> > hi", "b"]);
 });

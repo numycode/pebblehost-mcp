@@ -28,6 +28,8 @@ For older output, or when the server is offline, use `read_file` on `logs/latest
 
 There is no tool for arbitrary console commands; see [Rank guard](#rank-guard).
 
+Tools that send a console command (`list_players` and the `lp_*` tools) run one at a time per server, and `read_console` waits for a running one, so outputs never mix. Each returns only its own command's output: console lines printed after it was sent, cut at another command's echo; the `lp_*` tools fall back to only the lines `logs/latest.log` gained while the command ran.
+
 ### LuckPerms groups
 
 Each tool runs one fixed command built from validated arguments and returns its console output, or the end of `logs/latest.log` if none comes back. The server must be running.

@@ -122,11 +122,10 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, lines, wait_seconds }) => {
       const id = client.resolveServer(arg);
-      const capture = await client.captureConsole(id, {
-        history: true,
-        waitMs: Math.max(wait_seconds * 1000, 500),
-        maxLines: lines,
-      });
+      // Waits for any running console command, so this doesn't show half of its output.
+      const capture = await client.withConsoleLock(id, () =>
+        client.captureConsole(id, { history: true, waitMs: Math.max(wait_seconds * 1000, 500), maxLines: lines }),
+      );
       const header = `Server ${id} state: ${capture.state ?? "unknown"}`;
       if (!capture.lines.length) {
         return text(`${header}\n(no console output${capture.state === "offline" ? "; the server is offline" : ""})`);
@@ -146,8 +145,8 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
     async ({ server: arg }) => {
       const id = client.resolveServer(arg);
-      const capture = await client.captureConsole(id, { command: "list", history: false, waitMs: 2000, maxLines: 50 });
-      const output = capture.lines.join("\n");
+      const { lines } = await client.runConsoleCommand(id, "list", { waitMs: 2000, maxLines: 50 });
+      const output = lines.join("\n");
       return text(output || 'The server printed nothing for "list" within 2 seconds. Try read_console.');
     },
   );
