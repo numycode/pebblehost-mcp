@@ -67,6 +67,9 @@ export function isBlockedNode(node: string): boolean {
     n.includes("*") ||
     n.startsWith("luckperms.") ||
     n.startsWith("group.") ||
+    // weight.N is the group's weight (what setweight writes); meta.K.V would bypass the meta key checks.
+    n.startsWith("weight.") ||
+    n.startsWith("meta.") ||
     n === "minecraft.command.op" ||
     n === "bukkit.command.op"
   );
@@ -89,6 +92,46 @@ function worldContext(world?: string): string {
   return ` world=${world}`;
 }
 
+export const META_KEY = /^[a-z0-9_.-]{1,64}$/;
+// Prefix, suffix, and meta values: one line, no double quotes (they delimit the value on the console).
+export const META_VALUE = /^[^"\u0000-\u001f\u007f]{1,128}$/;
+const PRIORITY = /^\d{1,6}$/;
+
+/**
+ * Meta keys that LuckPerms or common plugins read for rank order or group membership. LuckPerms keeps
+ * weight as a weight.N node, but some plugins read a "weight" meta key, so these are refused too.
+ */
+export function isBlockedMetaKey(key: string): boolean {
+  return /^(weight|primarygroup|primary-group|primary_group|group|groups|parent|parents|inherit|track|rank|luckperms)/.test(key.toLowerCase());
+}
+
+function checkMetaKey(key: string) {
+  if (!META_KEY.test(key)) throw new Error(`Invalid meta key "${key}": use 1-64 of a-z, 0-9, _ . and -.`);
+  if (isBlockedMetaKey(key)) throw new Error(`Refused: meta key "${key}" can affect ranks, which this MCP server never changes.`);
+}
+
+function checkMetaValue(value: string) {
+  if (!META_VALUE.test(value)) throw new Error("Invalid value: 1-128 characters on one line, without double quotes.");
+}
+
+function checkPriority(priority: string | number) {
+  if (!PRIORITY.test(String(priority))) throw new Error(`Invalid priority "${priority}": use a whole number from 0 to 999999.`);
+}
+
+/** A value as one console argument: quoted when it has spaces. */
+const arg = (value: string) => (/\s/.test(value) ? `"${value}"` : value);
+
+const MAX_TEMP_SECONDS = 30 * 24 * 60 * 60;
+const UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+
+/** Checks a settemp duration such as "2h" or "1d12h": 1 minute to 30 days. */
+function checkDuration(duration: string) {
+  if (!/^(?:\d{1,6}[smhdw])+$/i.test(duration)) throw new Error(`Invalid duration "${duration}": use a form like 30m, 2h, or 1d12h.`);
+  let seconds = 0;
+  for (const [, n, unit] of duration.toLowerCase().matchAll(/(\d+)([smhdw])/g)) seconds += Number(n) * UNIT_SECONDS[unit];
+  if (seconds < 60 || seconds > MAX_TEMP_SECONDS) throw new Error(`Refused: temporary permissions last 1 minute to 30 days, not ${duration}.`);
+}
+
 /** The only LuckPerms commands this MCP server sends. Each validates its arguments. */
 export const luckperms = {
   listGroups: () => "lp listgroups",
@@ -109,7 +152,132 @@ export const luckperms = {
     checkNode(node, true);
     return `lp group ${group} permission unset ${node}${worldContext(world)}`;
   },
+  permissionSetTemp: (group: string, node: string, value: boolean, duration: string, modifier?: string, world?: string) => {
+    checkGroup(group);
+    checkNode(node, true);
+    checkDuration(duration);
+    if (modifier !== undefined && !["accumulate", "replace", "deny"].includes(modifier)) {
+      throw new Error(`Invalid temporary modifier "${modifier}": use accumulate, replace, or deny.`);
+    }
+    return `lp group ${group} permission settemp ${node} ${value} ${duration}${modifier ? ` ${modifier}` : ""}${worldContext(world)}`;
+  },
+  permissionUnsetTemp: (group: string, node: string, duration?: string, world?: string) => {
+    checkGroup(group);
+    checkNode(node, true);
+    if (duration !== undefined) checkDuration(duration);
+    return `lp group ${group} permission unsettemp ${node}${duration ? ` ${duration}` : ""}${worldContext(world)}`;
+  },
+  metaInfo: (group: string) => (checkGroup(group), `lp group ${group} meta info`),
+  metaSet: (group: string, key: string, value: string, world?: string) => {
+    checkGroup(group);
+    checkMetaKey(key);
+    checkMetaValue(value);
+    return `lp group ${group} meta set ${key} ${arg(value)}${worldContext(world)}`;
+  },
+  metaUnset: (group: string, key: string, world?: string) => {
+    checkGroup(group);
+    checkMetaKey(key);
+    return `lp group ${group} meta unset ${key}${worldContext(world)}`;
+  },
+  setAffix: (group: string, kind: "prefix" | "suffix", priority: string | number, value: string, world?: string) => {
+    checkGroup(group);
+    checkPriority(priority);
+    checkMetaValue(value);
+    return `lp group ${group} meta set${kind} ${priority} ${arg(value)}${worldContext(world)}`;
+  },
+  removeAffix: (group: string, kind: "prefix" | "suffix", priority: string | number, value?: string, world?: string) => {
+    checkGroup(group);
+    checkPriority(priority);
+    if (value !== undefined) checkMetaValue(value);
+    return `lp group ${group} meta remove${kind} ${priority}${value !== undefined ? ` ${arg(value)}` : ""}${worldContext(world)}`;
+  },
+  listTracks: () => "lp listtracks",
+  trackInfo: (track: string) => {
+    if (!GROUP.test(track)) throw new Error(`Invalid track "${track}": use 1-36 of a-z, 0-9, _ and -.`);
+    return `lp track ${track} info`;
+  },
+  search: (node: string) => (checkNode(node, false), `lp search ${node}`),
 };
+
+/**
+ * Parses a LuckPerms console command (after lp or luckperms) against an allowlist of group-level
+ * commands and returns it rebuilt by the luckperms builders, which validate every argument. Anything
+ * else, including every user, parent, track-editing, and group-admin command, is refused.
+ */
+export function parseLuckPermsCommand(rest: string): string {
+  const refused = () =>
+    new Error(
+      `Refused: "lp ${rest}" is not an allowed LuckPerms command. Allowed: listgroups, listtracks, track T info, search NODE, and group G info, permission info/check/set/unset/settemp/unsettemp, meta info/set/unset/setprefix/setsuffix/removeprefix/removesuffix. Users, parents, tracks, and group admin are never changed.`,
+    );
+  // Words, or "double-quoted values" without inner quotes; anything else (a stray quote) is refused.
+  if (!/^\s*(?:(?:"[^"]*"|[^\s"]+)\s*)*$/.test(rest)) throw refused();
+  const tokens = [...rest.matchAll(/"([^"]*)"|([^\s"]+)/g)].map((m) => ({ text: m[1] ?? m[2], quoted: m[1] !== undefined }));
+  const word = (i: number) => (tokens[i] && !tokens[i].quoted ? tokens[i].text.toLowerCase() : undefined);
+  const plain = (i: number) => (tokens[i] && !tokens[i].quoted ? tokens[i].text : undefined);
+  // An optional trailing world=NAME context; any other context (server=, or a second one) is refused.
+  let world: string | undefined;
+  const last = tokens.at(-1);
+  if (last && !last.quoted && /^world=/i.test(last.text)) {
+    world = last.text.slice(6);
+    tokens.pop();
+  }
+  if (tokens.some((t) => !t.quoted && t.text.includes("="))) throw refused();
+  const n = tokens.length;
+  const noWorld = (cmd: string) => {
+    if (world !== undefined) throw refused();
+    return cmd;
+  };
+  const bool = (i: number) => {
+    const v = word(i);
+    if (v !== "true" && v !== "false") throw refused();
+    return v === "true";
+  };
+
+  switch (word(0)) {
+    case "listgroups":
+      if (n === 1) return noWorld(luckperms.listGroups());
+      break;
+    case "listtracks":
+      if (n === 1) return noWorld(luckperms.listTracks());
+      break;
+    case "track":
+      if (n === 3 && word(2) === "info") return noWorld(luckperms.trackInfo(plain(1) ?? ""));
+      break;
+    case "search":
+      if (n === 2) return noWorld(luckperms.search(plain(1) ?? ""));
+      break;
+    case "group": {
+      const g = plain(1) ?? "";
+      const sub = word(3);
+      const p = plain(4) ?? "";
+      const value = (i: number) => tokens[i]?.text ?? "";
+      if (word(2) === "info" && n === 3) return noWorld(luckperms.groupInfo(g));
+      if (word(2) === "permission") {
+        if (sub === "info" && n === 4) return noWorld(luckperms.permissionInfo(g));
+        if (sub === "check" && n === 5) return luckperms.permissionCheck(g, p) + worldContext(world);
+        if (sub === "set" && (n === 5 || n === 6)) return luckperms.permissionSet(g, p, n === 6 ? bool(5) : true, world);
+        if (sub === "unset" && n === 5) return luckperms.permissionUnset(g, p, world);
+        if (sub === "settemp" && (n === 7 || n === 8)) {
+          return luckperms.permissionSetTemp(g, p, bool(5), plain(6) ?? "", n === 8 ? word(7) : undefined, world);
+        }
+        if (sub === "unsettemp" && (n === 5 || n === 6)) return luckperms.permissionUnsetTemp(g, p, n === 6 ? plain(5) : undefined, world);
+      }
+      if (word(2) === "meta") {
+        if (sub === "info" && n === 4) return noWorld(luckperms.metaInfo(g));
+        if (sub === "set" && n === 6) return luckperms.metaSet(g, p.toLowerCase(), value(5), world);
+        if (sub === "unset" && n === 5) return luckperms.metaUnset(g, p.toLowerCase(), world);
+        if ((sub === "setprefix" || sub === "setsuffix") && n === 6) {
+          return luckperms.setAffix(g, sub === "setprefix" ? "prefix" : "suffix", p, value(5), world);
+        }
+        if ((sub === "removeprefix" || sub === "removesuffix") && (n === 5 || n === 6)) {
+          return luckperms.removeAffix(g, sub === "removeprefix" ? "prefix" : "suffix", p, n === 6 ? value(5) : undefined, world);
+        }
+      }
+      break;
+    }
+  }
+  throw refused();
+}
 
 /**
  * True when changing this path could grant ranks or op: ops.json, permissions.yml, and bukkit.yml
@@ -307,6 +475,10 @@ export function checkSendCommand(input: string): string {
   const command = input.trim().replace(/^\/+/, "").trim();
   if (!command) throw new Error("Refused: the command is empty.");
   if (command.length > 500) throw new Error("Refused: the command is longer than 500 characters.");
+  // lp and luckperms (also namespaced, as luckperms:lp) go through the strict group-level parser
+  // instead of the word check; every other command keeps the full rank guard.
+  const lp = /^(?:[a-z0-9_.-]+:)?(lp|luckperms)(?:\s+([\s\S]*))?$/i.exec(command);
+  if (lp) return parseLuckPermsCommand(lp[2] ?? "");
   checkConsoleCommand(command);
   const words = command
     .toLowerCase()

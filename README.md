@@ -28,7 +28,7 @@ For older output, or when the server is offline, use `read_file` on `logs/latest
 
 | Tool | What it does |
 | --- | --- |
-| `send_command` | **Destructive.** Sends one console command (a leading `/` is removed) and returns the output printed after it, with secret values redacted. Refuses empty or multi-line input, everything the [rank guard](#rank-guard) refuses, and commands that need the owner: `op`, `deop`, `stop`, `restart`, `reload`/`rl`, `ban-ip`, `pardon-ip`, `whitelist off`, and AuthMe `password`/`unregister`. |
+| `send_command` | **Destructive.** Sends one console command (a leading `/` is removed) and returns the output printed after it, with secret values redacted. Refuses empty or multi-line input, everything the [rank guard](#rank-guard) refuses (except the group-level LuckPerms commands below), and commands that need the owner: `op`, `deop`, `stop`, `restart`, `reload`/`rl`, `ban-ip`, `pardon-ip`, `whitelist off`, and AuthMe `password`/`unregister`. |
 
 Tools that send a console command (`list_players` and the `lp_*` tools) run one at a time per server, and `read_console` waits for a running one, so outputs never mix. Each returns only its own command's output: console lines printed after it was sent, cut at another command's echo; the `lp_*` tools fall back to only the lines `logs/latest.log` gained while the command ran.
 
@@ -44,8 +44,13 @@ Each tool runs one fixed command built from validated arguments and returns its 
 | `lp_group_permission_check` | `lp group G permission check NODE` |
 | `lp_group_permission_set` | **Destructive.** `lp group G permission set NODE true\|false [world=W]` |
 | `lp_group_permission_unset` | **Destructive.** `lp group G permission unset NODE [world=W]` |
+| `lp_group_meta_info` | `lp group G meta info` |
+| `lp_group_meta_set` | **Destructive.** `lp group G meta setprefix\|setsuffix PRIORITY VALUE [world=W]` |
+| `lp_group_meta_unset` | **Destructive.** `lp group G meta removeprefix\|removesuffix PRIORITY [VALUE] [world=W]` |
 
-Groups must match `^[a-z0-9_-]{1,36}$`, nodes `^[A-Za-z0-9_.:-]{1,120}$`, and worlds `^[A-Za-z0-9_.-]{1,64}$`; `world=` is the only context. `set` and `unset` refuse `*`, any node starting with `luckperms.` or `group.`, `minecraft.command.op`, and `bukkit.command.op`, for every group.
+`send_command` also accepts these `lp`/`luckperms` commands, parsed strictly and rebuilt from validated arguments: `listgroups`, `listtracks`, `track T info`, `search NODE`, and `group G` `info`, `permission info|check|set|unset|settemp|unsettemp`, `meta info|set|unset|setprefix|setsuffix|removeprefix|removesuffix`. Everything else is refused: users, `parent`, track edits, `promote`/`demote`, `creategroup`/`deletegroup`, `setweight`/`rename`/`clone`, `editor`, `import`/`export`, `bulkupdate`, `sync`, `verbose`, `tree`, `networksync`. Temporary permissions last 1 minute to 30 days. Meta keys starting with `weight`, `primarygroup`, `group`, `parent`, `inherit`, `track`, `rank`, or `luckperms` are refused, and meta values are one line of up to 128 characters without double quotes.
+
+Groups must match `^[a-z0-9_-]{1,36}$`, nodes `^[A-Za-z0-9_.:-]{1,120}$`, and worlds `^[A-Za-z0-9_.-]{1,64}$`; `world=` is the only context. `set`, `unset`, `settemp`, and `unsettemp` refuse any node containing `*`, any node starting with `luckperms.`, `group.`, `weight.` (the group's rank weight), or `meta.`, `minecraft.command.op`, and `bukkit.command.op`, for every group.
 
 ### Rank guard
 

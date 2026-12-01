@@ -92,4 +92,45 @@ export function registerLuckPermsTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, group, node, world }) => run(arg, luckperms.permissionUnset(group, node, world)),
   );
+
+  server.registerTool(
+    "lp_group_meta_info",
+    {
+      title: "Show a LuckPerms group's meta",
+      description: "Runs `lp group G meta info`: the group's prefixes, suffixes, and meta values.",
+      inputSchema: { server: serverArg, group: groupArg },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ server: arg, group }) => run(arg, luckperms.metaInfo(group)),
+  );
+
+  const affixArgs = {
+    server: serverArg,
+    group: groupArg,
+    kind: z.enum(["prefix", "suffix"]),
+    priority: z.number().int().min(0).max(999999).describe("Higher priority wins when a player has several."),
+    world: worldArg,
+  };
+
+  server.registerTool(
+    "lp_group_meta_set",
+    {
+      title: "Set a LuckPerms group prefix or suffix",
+      description: `${DESTRUCTIVE} changes the chat prefix or suffix everyone in the group shows. Runs \`lp group G meta setprefix|setsuffix PRIORITY VALUE [world=W]\`.`,
+      inputSchema: { ...affixArgs, value: z.string().describe('The prefix or suffix, such as "&a[Builder] ": up to 128 characters, no double quotes.') },
+      annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ server: arg, group, kind, priority, value, world }) => run(arg, luckperms.setAffix(group, kind, priority, value, world)),
+  );
+
+  server.registerTool(
+    "lp_group_meta_unset",
+    {
+      title: "Remove a LuckPerms group prefix or suffix",
+      description: `${DESTRUCTIVE} changes the chat prefix or suffix everyone in the group shows. Runs \`lp group G meta removeprefix|removesuffix PRIORITY [VALUE] [world=W]\`.`,
+      inputSchema: { ...affixArgs, value: z.string().optional().describe("Only remove this exact value; omit to remove any at that priority.") },
+      annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ server: arg, group, kind, priority, value, world }) => run(arg, luckperms.removeAffix(group, kind, priority, value, world)),
+  );
 }

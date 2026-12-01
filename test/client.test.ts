@@ -636,3 +636,26 @@ test("move_file moves a plain NAME.jar between plugins/ and plugins/disabled/ or
   assert.equal(calls.length, 0);
   await client.writeFile("5f1680e2", "plugins/disabled/x.yml", "ok");
 });
+
+test("the typed meta tools build prefix and suffix commands, and the writes are DESTRUCTIVE", async () => {
+  running = true;
+  silent = false;
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(client).connect(serverSide);
+  const mcp = new Client({ name: "test", version: "0" });
+  await mcp.connect(clientSide);
+  const tools = new Map((await mcp.listTools()).tools.map((t) => [t.name, t]));
+  for (const name of ["lp_group_meta_set", "lp_group_meta_unset"]) {
+    assert.match(tools.get(name)!.description!, /^DESTRUCTIVE:/, name);
+    assert.equal(tools.get(name)!.annotations?.destructiveHint, true, name);
+  }
+  assert.equal(tools.get("lp_group_meta_info")!.annotations?.readOnlyHint, true);
+  commands.length = 0;
+  await mcp.callTool({ name: "lp_group_meta_set", arguments: { group: "builder", kind: "prefix", priority: 100, value: "&a[Builder] " } });
+  await mcp.callTool({ name: "lp_group_meta_unset", arguments: { group: "builder", kind: "suffix", priority: 5 } });
+  await mcp.callTool({ name: "lp_group_meta_info", arguments: { group: "builder" } });
+  const bad = await mcp.callTool({ name: "lp_group_meta_set", arguments: { group: "builder", kind: "prefix", priority: 1, value: 'x" world=y' } });
+  assert.equal(bad.isError, true);
+  assert.deepEqual(commands, ['lp group builder meta setprefix 100 "&a[Builder] "', "lp group builder meta removesuffix 5", "lp group builder meta info"]);
+  await mcp.close();
+});

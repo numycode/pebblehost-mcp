@@ -1,7 +1,7 @@
 // The rank guard: console blocklist, LuckPerms command builders, node blocklist, and protected files.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkConsoleCommand, checkJarMove, checkSendCommand, GROUP, isBlockedNode, isProtectedPath, isSecretPath, luckperms, NODE, redactSecrets, restoreRedacted } from "../src/guard.js";
+import { checkConsoleCommand, checkJarMove, checkSendCommand, GROUP, isBlockedMetaKey, isBlockedNode, isProtectedPath, isSecretPath, luckperms, NODE, redactSecrets, restoreRedacted } from "../src/guard.js";
 
 test("console commands that could assign ranks or op are refused, however they are written", () => {
   const refused = [
@@ -170,7 +170,7 @@ test("send_command input is one line, without a leading slash, and never a rank 
   assert.equal(checkSendCommand("/plugins"), "plugins");
   assert.equal(checkSendCommand("  //viaversion list "), "viaversion list");
   for (const ok of ["whitelist on", "whitelist add Steve", "authme help", "say restarting soon", "kick Steve bye"]) assert.doesNotThrow(() => checkSendCommand(ok), ok);
-  for (const bad of ["", " ", "/", "a\nb", "a\rb", "a\tb", "a\u0000", "x".repeat(501), "op Steve", "minecraft:deop Steve", "Stop", "minecraft:restart", "reload", "rl", "bukkit:reload confirm", "ban-ip 1.2.3.4", "pardon-ip 1.2.3.4", "whitelist off", "authme password a b", "authmereloaded:authme unregister a", "lp user Steve permission set *", "lp group builder info", "luckperms:lp listgroups", "execute run say x"]) {
+  for (const bad of ["", " ", "/", "a\nb", "a\rb", "a\tb", "a\u0000", "x".repeat(501), "op Steve", "minecraft:deop Steve", "Stop", "minecraft:restart", "reload", "rl", "bukkit:reload confirm", "ban-ip 1.2.3.4", "pardon-ip 1.2.3.4", "whitelist off", "authme password a b", "authmereloaded:authme unregister a", "lp user Steve permission set *", "execute run say x", "execute run lp listgroups", "perms group builder info"]) {
     assert.throws(() => checkSendCommand(bad), /Refused/, JSON.stringify(bad));
   }
 });
@@ -182,4 +182,62 @@ test("jar moves are limited to plain names between plugins/ and its disabled fol
   for (const [from, to] of [["plugins/a.jar", "plugins/b.jar"], ["plugins/.jar", "plugins/disabled/.jar"], ["plugins/a.tar.jar", "plugins/disabled/a.tar.jar"], ["plugins/disabled/a.jar", "plugins/disabled/a.jar"]]) {
     assert.throws(() => checkJarMove(from, to), /Refused/, `${from} -> ${to}`);
   }
+});
+
+test("send_command allows only group-level LuckPerms commands, rebuilt from validated arguments", () => {
+  const allowed: Array<[string, string]> = [
+    ["lp listgroups", "lp listgroups"],
+    ["/LP LISTGROUPS", "lp listgroups"],
+    ["luckperms listtracks", "lp listtracks"],
+    ["luckperms:lp track staff info", "lp track staff info"],
+    ["lp search essentials.fly", "lp search essentials.fly"],
+    ["lp search group.admin", "lp search group.admin"],
+    ["lp group builder info", "lp group builder info"],
+    ["lp group builder permission info", "lp group builder permission info"],
+    ["lp group builder permission check worldedit.wand", "lp group builder permission check worldedit.wand"],
+    ["lp group builder permission check worldedit.wand world=nether", "lp group builder permission check worldedit.wand world=nether"],
+    ["lp group builder permission set worldedit.wand", "lp group builder permission set worldedit.wand true"],
+    ["lp group builder permission set essentials.fly false world=lobby", "lp group builder permission set essentials.fly false world=lobby"],
+    ["lp group builder permission unset essentials.fly", "lp group builder permission unset essentials.fly"],
+    ["lp group builder permission settemp essentials.fly true 2h", "lp group builder permission settemp essentials.fly true 2h"],
+    ["lp group builder permission settemp essentials.fly true 1d12h accumulate world=w", "lp group builder permission settemp essentials.fly true 1d12h accumulate world=w"],
+    ["lp group builder permission unsettemp essentials.fly", "lp group builder permission unsettemp essentials.fly"],
+    ["lp group builder meta info", "lp group builder meta info"],
+    ['lp group builder meta setprefix 100 "&a[Builder] "', 'lp group builder meta setprefix 100 "&a[Builder] "'],
+    ["lp group builder meta setsuffix 5 &7*", "lp group builder meta setsuffix 5 &7*"],
+    ["lp group builder meta removeprefix 100", "lp group builder meta removeprefix 100"],
+    ["lp group builder meta removesuffix 5 &7*", "lp group builder meta removesuffix 5 &7*"],
+    ['lp group builder meta set color "dark green"', 'lp group builder meta set color "dark green"'],
+    ["lp group builder meta unset color", "lp group builder meta unset color"],
+  ];
+  for (const [input, expected] of allowed) assert.equal(checkSendCommand(input), expected, input);
+
+  const refused = [
+    "lp", "lp user Steve info", "lp user Steve parent set admin", "luckperms user Steve permission set x",
+    "lp group builder parent add admin", "lp group builder parent info", "lp track staff insert admin 1", "lp track staff remove admin",
+    "lp track staff append admin", "lp promote Steve staff", "lp demote Steve staff", "lp creategroup x", "lp deletegroup x",
+    "lp group builder setweight 100", "lp group builder rename x", "lp group builder clone x", "lp editor", "lp import x", "lp export x",
+    "lp bulkupdate all delete", "lp sync", "lp verbose on", "lp tree", "lp networksync", "lp group builder clear",
+    // Rank-granting nodes, via set and settemp.
+    "lp group default permission set *", "lp group default permission set essentials.*", "lp group default permission set luckperms.user.parent.set",
+    "lp group default permission settemp luckperms.group.admin.parent.add true 1h", "lp group default permission set minecraft.command.op",
+    "lp group default permission set bukkit.command.op true", "lp group default permission set group.admin", "lp group default permission settemp group.admin true 1h",
+    "lp group default permission set weight.1000", "lp group default permission set meta.weight.10", "lp group default permission unset group.default",
+    // Arguments, contexts, and durations.
+    "lp group Admin info", "lp group builder permission set a b c", "lp group builder permission set x maybe",
+    "lp group builder permission set x true server=lobby", "lp group builder permission set x true world=a world=b",
+    "lp group builder permission set x true world=a b", "lp listgroups world=x", "lp group builder permission settemp x true 30s",
+    "lp group builder permission settemp x true 31d", "lp group builder permission settemp x true forever", "lp group builder permission settemp x true 1h never",
+    // Meta keys and values.
+    "lp group builder meta set weight 100", "lp group builder meta set primarygroup admin", "lp group builder meta set group admin",
+    "lp group builder meta set rank 1", 'lp group builder meta setprefix 100 "a"b"', "lp group builder meta setprefix high x",
+    'lp group builder meta setprefix 100 "' + "x".repeat(129) + '"', "lp group builder meta set",
+  ];
+  for (const input of refused) assert.throws(() => checkSendCommand(input), /Refused|Invalid/, input);
+
+  // The word check is not loosened for anything else.
+  for (const input of ["say lp group builder info", "execute run lp group builder info", "op Steve", "say please promote me"]) {
+    assert.throws(() => checkSendCommand(input), /Refused/, input);
+  }
+  assert.ok(isBlockedMetaKey("Weight") && !isBlockedMetaKey("color"));
 });
