@@ -5,6 +5,7 @@ import {
   checkFileTarget,
   checkJarMove,
   JAR_FOLDERS,
+  SERVER_JAR_ARCHIVES,
   checkFolderTarget,
   checkSecretPath,
   checkWritablePath,
@@ -232,14 +233,18 @@ export class PebbleHostClient {
     return this.serverPath(server, `files/${action}`, query);
   }
 
-  async listFiles(server: string, directory: string): Promise<FileEntry[]> {
+  private async listAttributes(server: string, directory: string): Promise<FileAttributes[]> {
     const { data } = await this.request<{ data: Array<{ attributes: FileAttributes }> }>(
       "GET",
       this.filesPath(server, "list", { directory: safePath(directory) }),
     );
-    return data.map(({ attributes: a }) => ({
+    return data.map((d) => d.attributes);
+  }
+
+  async listFiles(server: string, directory: string): Promise<FileEntry[]> {
+    return (await this.listAttributes(server, directory)).map((a) => ({
       name: a.name,
-      type: a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory" ? "directory" : "file",
+      type: isDirectory(a) ? "directory" : "file",
       size: a.size === null || a.size === undefined ? null : Number(a.size),
       modified: a.modified ?? null,
     }));
@@ -305,10 +310,35 @@ export class PebbleHostClient {
         await this.request("POST", this.filesPath(server, "create-folder"), { root: `/${JAR_FOLDERS.plugins}`, name: "disabled" });
       }
     }
+    // Only a paper-*.jar passes checkJarMove from the root; plugin jars also move to old-jars-1.17.1/.
+    if (jarDestination !== undefined && !relative(from).includes("/") && SERVER_JAR_ARCHIVES.some((f) => f === jarDestination)) {
+      await this.checkServerJarArchive(server, relative(from), jarDestination);
+    }
     await this.request("PUT", this.filesPath(server, "rename"), {
       root: "/",
       files: [{ from: relative(from), to: relative(to) }],
     });
+  }
+
+  /**
+   * Before a root server jar moves to an archive folder: the jar must be a regular file in the root,
+   * the folder a real directory (old-jars/ is created if missing), and the name free there, so
+   * nothing is overwritten or moved through a symlink.
+   */
+  private async checkServerJarArchive(server: string, name: string, folder: string): Promise<void> {
+    const root = await this.listAttributes(server, "/");
+    const jar = root.find((a) => a.name === name);
+    if (!jar || isDirectory(jar) || jar.is_symlink) throw new Error(`Refused: ${name} is not a regular file in the server root.`);
+    const dir = root.find((a) => a.name === folder);
+    if (!dir) {
+      if (folder !== "old-jars") throw new Error(`Refused: ${folder}/ does not exist.`);
+      await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: folder });
+      return;
+    }
+    if (!isDirectory(dir) || dir.is_symlink) throw new Error(`Refused: ${folder} is not a regular folder.`);
+    if ((await this.listAttributes(server, folder)).some((a) => a.name === name)) {
+      throw new Error(`Refused: ${folder}/${name} already exists; move_file never overwrites it.`);
+    }
   }
 
   /** By default PebbleHost moves deleted files to a trash bin they can be restored from for 24 hours. */
@@ -667,6 +697,11 @@ interface FileAttributes {
   mime?: string | null;
   mimetype?: string | null;
   is_file?: boolean;
+  is_symlink?: boolean;
+}
+
+function isDirectory(a: FileAttributes): boolean {
+  return a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory";
 }
 
 export interface FileEntry {

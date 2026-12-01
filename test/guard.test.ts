@@ -184,6 +184,39 @@ test("jar moves are limited to plain names between plugins/ and its disabled fol
   }
 });
 
+test("a root paper-*.jar may only move out, keeping its name, to old-jars-1.17.1/ or old-jars/", () => {
+  assert.equal(checkJarMove("paper-1.21.4-232.jar", "old-jars/paper-1.21.4-232.jar"), "old-jars");
+  assert.equal(checkJarMove("/paper-1.17.1-411.jar", "old-jars-1.17.1/paper-1.17.1-411.jar"), "old-jars-1.17.1");
+  assert.equal(checkJarMove("paper-x_y.jar", "/old-jars/paper-x_y.jar"), "old-jars");
+  for (const [from, to] of [
+    ["paper-1.21.jar", "old-jars/paper-1.21.1.jar"], // renamed
+    ["paper-1.21.jar", "paper-1.22.jar"], // renamed in the root
+    ["paper-1.21.jar", "plugins/paper-1.21.jar"], // into plugins/
+    ["paper-1.21.jar", "plugins/disabled/paper-1.21.jar"],
+    ["paper-1.21.jar", "old-jars/sub/paper-1.21.jar"],
+    ["paper-1.21.jar", "old-jars2/paper-1.21.jar"],
+    ["paper-1.21.jar", "./old-jars/paper-1.21.jar"],
+    ["paper-1.21.jar", "old-jars//paper-1.21.jar"],
+    ["./paper-1.21.jar", "old-jars/paper-1.21.jar"],
+    ["paper-..jar", "old-jars/paper-..jar"],
+    ["paper-1.21.jar", "old-jars/../paper-1.21.jar"],
+    ["paper-1.21.jar", "old-jars\\paper-1.21.jar"],
+    ["paper-%2E%2E.jar", "old-jars/paper-%2E%2E.jar"],
+    ["Paper-1.21.jar", "old-jars/Paper-1.21.jar"], // not a paper-*.jar
+    ["paper-1.21.JAR", "old-jars/paper-1.21.JAR"],
+    ["paper-1.21.jar ", "old-jars/paper-1.21.jar "],
+    ["paper-.jar", "old-jars/paper-.jar"],
+    ["server.jar", "old-jars/server.jar"], // non-paper jars stay in the root
+    ["spigot-1.21.jar", "old-jars-1.17.1/spigot-1.21.jar"],
+    ["old-jars/paper-1.21.jar", "paper-1.21.jar"], // never into the root
+    ["old-jars-1.17.1/paper-1.17.jar", "paper-1.17.jar"],
+    ["plugins/x.jar", "x.jar"],
+    ["plugins/paper-1.21.jar", "old-jars/paper-1.21.jar"],
+  ]) {
+    assert.throws(() => checkJarMove(from, to), /Refused|Invalid path|control/, `${from} -> ${to}`);
+  }
+});
+
 test("send_command allows only group-level LuckPerms commands, rebuilt from validated arguments", () => {
   const allowed: Array<[string, string]> = [
     ["lp listgroups", "lp listgroups"],

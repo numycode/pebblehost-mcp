@@ -497,18 +497,22 @@ export function checkSendCommand(input: string): string {
 export const JAR_FOLDERS = { plugins: "plugins", disabled: "plugins/disabled", oldJars: "old-jars-1.17.1" } as const;
 // NAME.jar; dots only before version parts that start with a digit (ViaVersion-5.0.3.jar), so x.zip.jar is refused.
 const PLAIN_JAR = /^[A-Za-z0-9][A-Za-z0-9_+() -]*(?:\.[0-9][A-Za-z0-9_+-]*)*\.jar$/;
+/** A server jar in the root, such as paper-1.21.4-232.jar, which may only be moved out to an archive folder. */
+const PAPER_JAR = /^paper-[A-Za-z0-9._-]+\.jar$/;
+export const SERVER_JAR_ARCHIVES = [JAR_FOLDERS.oldJars, "old-jars"] as const;
 
 /**
  * For a move that involves an archive or executable, throws unless it moves a plain NAME.jar,
- * keeping its name, between plugins/ and plugins/disabled/ or old-jars-1.17.1/, and returns the
- * destination folder. Returns undefined for moves that involve no such file.
+ * keeping its name, between plugins/ and plugins/disabled/ or old-jars-1.17.1/, or moves a root
+ * paper-*.jar, keeping its name, into old-jars-1.17.1/ or old-jars/. Returns the destination
+ * folder, or undefined for moves that involve no such file.
  */
 export function checkJarMove(from: string, to: string): string | undefined {
   const involves = [from, to].some((p) => isCodeFile(normalizedSegments(p).at(-1) ?? ""));
   if (!involves) return undefined;
   const refused = () =>
     new Error(
-      `Refused: a jar can only be moved, keeping the same plain NAME.jar name, between ${JAR_FOLDERS.plugins}/ and ${JAR_FOLDERS.disabled}/ or ${JAR_FOLDERS.oldJars}/.`,
+      `Refused: a jar can only be moved, keeping the same plain NAME.jar name, between ${JAR_FOLDERS.plugins}/ and ${JAR_FOLDERS.disabled}/ or ${JAR_FOLDERS.oldJars}/, or a paper-*.jar from the server root into ${SERVER_JAR_ARCHIVES.map((f) => `${f}/`).join(" or ")}.`,
     );
   const split = (p: string) => {
     if (p.includes("\\")) throw refused();
@@ -517,6 +521,13 @@ export function checkJarMove(from: string, to: string): string | undefined {
   };
   const a = split(from);
   const b = split(to);
+  // A server jar may leave the root for an archive folder; the paths must be exactly NAME and FOLDER/NAME.
+  if (a.dir === "" && PAPER_JAR.test(a.name)) {
+    const exact = (p: string) => p.replace(/^\/+/, "");
+    const folder = SERVER_JAR_ARCHIVES.find((f) => exact(to) === `${f}/${a.name}`);
+    if (exact(from) !== a.name || !folder || a.name.includes("..")) throw refused();
+    return folder;
+  }
   if (a.name !== b.name || !PLAIN_JAR.test(a.name)) throw refused();
   const others: string[] = [JAR_FOLDERS.disabled, JAR_FOLDERS.oldJars];
   const allowed = (a.dir === JAR_FOLDERS.plugins && others.includes(b.dir)) || (b.dir === JAR_FOLDERS.plugins && others.includes(a.dir));

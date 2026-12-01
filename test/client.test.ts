@@ -19,6 +19,8 @@ let running = true;
 let silent = false;
 // Folders the fake panel lists in plugins/.
 const pluginDirs: string[] = [];
+// Raw entries the fake panel lists in other folders, by directory query.
+const listings = new Map<string, Array<{ name: string; is_file: boolean; is_symlink?: boolean }>>();
 const commands: string[] = [];
 const sockets = new Set<(line: string) => void>();
 const wsOrigins: string[] = [];
@@ -65,7 +67,9 @@ const http = createServer(async (req, res) => {
   }
   const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
   if (rest === "files/list") {
-    const dirs = url.searchParams.get("directory") === "plugins" ? pluginDirs : [];
+    const directory = url.searchParams.get("directory") ?? "";
+    if (listings.has(directory)) return json(200, { object: "list", data: listings.get(directory)!.map((attributes) => ({ attributes })) });
+    const dirs = directory === "plugins" ? pluginDirs : [];
     return json(200, { object: "list", data: dirs.map((name) => ({ attributes: { name, is_file: false, size: 0 } })) });
   }
   if (["files/upload", "files/compress", "files/extract", "files/pull", "files/rename", "files/create-folder"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
@@ -635,6 +639,59 @@ test("move_file moves a plain NAME.jar between plugins/ and plugins/disabled/ or
   await assert.rejects(client.uploadFile("5f1680e2", "x.jar", new Uint8Array(1), "plugins/disabled"), /Refused/);
   assert.equal(calls.length, 0);
   await client.writeFile("5f1680e2", "plugins/disabled/x.yml", "ok");
+});
+
+test("move_file archives a root paper-*.jar without overwriting or following symlinks", async () => {
+  const jar = "paper-1.21.4-232.jar";
+  const move = (to: string, from = jar) => client.renameFile("5f1680e2", from, to);
+  try {
+    calls.length = 0;
+    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars-1.17.1", is_file: false }]);
+    await move(`old-jars/${jar}`);
+    assert.deepEqual(calls.map((c) => [c.path, c.body]), [
+      ["files/create-folder", { root: "/", name: "old-jars" }],
+      ["files/rename", { root: "/", files: [{ from: jar, to: `old-jars/${jar}` }] }],
+    ]);
+
+    calls.length = 0;
+    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: false }, { name: "old-jars-1.17.1", is_file: false }]);
+    listings.set("old-jars", [{ name: "paper-1.20.jar", is_file: true }]);
+    listings.set("old-jars-1.17.1", []);
+    await move(`old-jars/${jar}`);
+    await move(`old-jars-1.17.1/${jar}`);
+    assert.deepEqual(calls.map((c) => c.path), ["files/rename", "files/rename"], "no folder created when it exists");
+
+    calls.length = 0;
+    listings.set("old-jars", [{ name: jar, is_file: true }]);
+    await assert.rejects(move(`old-jars/${jar}`), /already exists/);
+    listings.set("old-jars", [{ name: jar, is_file: false }]);
+    await assert.rejects(move(`old-jars/${jar}`), /already exists/);
+    listings.set("old-jars", []);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: true }, { name: "old-jars", is_file: false }]);
+    await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
+    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: false, is_symlink: true }]);
+    await assert.rejects(move(`old-jars/${jar}`), /not a regular folder/);
+    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: true }]);
+    await assert.rejects(move(`old-jars/${jar}`), /not a regular folder/);
+    listings.set("/", [{ name: jar, is_file: true }]);
+    await assert.rejects(move(`old-jars-1.17.1/${jar}`), /does not exist/);
+    listings.set("/", [{ name: jar, is_file: false }, { name: "old-jars", is_file: false }]);
+    await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
+    listings.set("/", [{ name: "old-jars", is_file: false }]);
+    await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
+    for (const [from, to] of [
+      [jar, `old-jars/paper-1.21.5.jar`],
+      [jar, `plugins/${jar}`],
+      [`old-jars/${jar}`, jar],
+      ["server.jar", "old-jars/server.jar"],
+      [jar, `old-jars/../${jar}`],
+    ]) {
+      await assert.rejects(move(to, from), /Refused|Invalid path/, `${from} -> ${to}`);
+    }
+    assert.equal(calls.length, 0, "refused moves never reach the panel");
+  } finally {
+    listings.clear();
+  }
 });
 
 test("the typed meta tools build prefix and suffix commands, and the writes are DESTRUCTIVE", async () => {
