@@ -26,7 +26,9 @@ Tools marked **destructive** start their description with `DESTRUCTIVE:` and say
 
 For older output, or when the server is offline, use `read_file` on `logs/latest.log` with `tail_lines`.
 
-There is no tool for arbitrary console commands; see [Rank guard](#rank-guard).
+| Tool | What it does |
+| --- | --- |
+| `send_command` | **Destructive.** Sends one console command (a leading `/` is removed) and returns the output printed after it, with secret values redacted. Refuses empty or multi-line input, everything the [rank guard](#rank-guard) refuses, and commands that need the owner: `op`, `deop`, `stop`, `restart`, `reload`/`rl`, `ban-ip`, `pardon-ip`, `whitelist off`, and AuthMe `password`/`unregister`. |
 
 Tools that send a console command (`list_players` and the `lp_*` tools) run one at a time per server, and `read_console` waits for a running one, so outputs never mix. Each returns only its own command's output: console lines printed after it was sent, cut at another command's echo; the `lp_*` tools fall back to only the lines `logs/latest.log` gained while the command ran.
 
@@ -49,10 +51,11 @@ Groups must match `^[a-z0-9_-]{1,36}$`, nodes `^[A-Za-z0-9_.:-]{1,120}$`, and wo
 
 Claude can never assign ranks or op:
 
-- No tool sends raw console commands. `create_schedule` command steps are checked, and any word that is a LuckPerms command (`lp`, `luckperms`, `perm(s)`, `permission(s)`, `lpv`, `lpb`, also as `/lp` or `luckperms:lp`), `op`, `deop`, `parent`, `promote`, `demote`, a track command, or a command that runs other commands (`execute`, `function`, `sudo`) is refused, so a step like `say no permission` is refused too.
+- `send_command` and `create_schedule` command steps are checked, and any word that is a LuckPerms command (`lp`, `luckperms`, `perm(s)`, `permission(s)`, `lpv`, `lpb`, also as `/lp` or `luckperms:lp`), `op`, `deop`, `parent`, `promote`, `demote`, a track command, or a command that runs other commands (`execute`, `function`, `sudo`) is refused, so a step like `say no permission` is refused too.
 - The panel's player op endpoints aren't used.
 - File tools refuse to write, edit, move, delete, restore, or download into `ops.json`, `permissions.yml`, or `bukkit.yml` at the root, any `LuckPerms` folder, or any `datapacks` folder (a datapack load function could run `op`). Downloads into the root folder need an explicit `filename`. Archives can't be extracted, since their contents can't be checked first.
 - No tool creates or overwrites archives or executable code: names with any of `.zip .tar .gz .tgz .xz .txz .bz2 .tbz2 .zst .7z .rar .war .ear .jar .sh .bash .py .js .mjs .cjs .bat .cmd .ps1 .exe .so .class` as an extension anywhere in the name (so `x.tar.gz` and `x.jar.yml` too) are refused for writing, editing, moving or renaming to, restoring, downloading, and uploading. Names are checked lowercased, percent-decoded, and with trailing dots and spaces removed; control characters (such as a decoded `%00`) are refused.
+- To disable or re-enable a plugin, `move_file` can move a plain `NAME.jar` (letters, digits, and version parts like `-5.0.3`; no double extensions), keeping its name, between top-level `plugins/` and `plugins/disabled/` (created if missing) or `old-jars-1.17.1/`. Every other jar move is refused.
 - Inside `plugins/`, only config files (`.yml .yaml .json .properties .conf .toml`) can be written, moved in, or restored, and the `plugins` folder itself can't be replaced.
 - `upload_file_from_url` always needs a `filename`, so the download can't name itself.
 - Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/` or a protected folder). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.

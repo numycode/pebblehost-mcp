@@ -1,6 +1,7 @@
 // Server overview, power, console, and players.
 import { z } from "zod";
 import type { ServerAttributes } from "../pebblehost.js";
+import { checkSendCommand } from "../guard.js";
 import { DESTRUCTIVE, serverArg, text, type ToolContext } from "./shared.js";
 
 function summarizeServer(s: ServerAttributes) {
@@ -101,6 +102,31 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
   );
 
+
+  server.registerTool(
+    "send_command",
+    {
+      title: "Run a console command",
+      description: `${DESTRUCTIVE} runs a command on the live server as the console. Sends one console command (a leading slash is removed) and returns the console output printed after it, with secret values redacted. Refused: anything that assigns ranks or op (every LuckPerms command, op, deop, parent, promote, demote, track, execute, function, sudo; use the lp_* tools for group permissions), and commands that need the owner (stop, restart, reload/rl, ban-ip, pardon-ip, whitelist off, authme password/unregister). Use set_power to start, stop, or restart.`,
+      inputSchema: {
+        server: serverArg,
+        command: z.string().describe('One console command, such as "plugins" or "viaversion list".'),
+        wait_seconds: z.number().min(1).max(30).default(3).describe("Seconds to collect output after sending."),
+      },
+      annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ server: arg, command, wait_seconds }) => {
+      const id = client.resolveServer(arg);
+      const checked = checkSendCommand(command);
+      const { lines, source } = await client.runConsoleCommand(id, checked, {
+        waitMs: wait_seconds * 1000,
+        maxLines: 500,
+        logFallback: true,
+      });
+      const from = source === "log" ? " (from logs/latest.log)" : "";
+      return text(`> ${checked}${from}\n${lines.join("\n") || `(no output within ${wait_seconds} seconds)`}`);
+    },
+  );
 
   server.registerTool(
     "read_console",

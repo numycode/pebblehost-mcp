@@ -121,7 +121,7 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     "move_file",
     {
       title: "Rename or move a file",
-      description: `Renames or moves a file or folder. Both paths are relative to the server root. The new path follows the same rules as write_file: ${CODE_FILES_NOTE}`,
+      description: `Renames or moves a file or folder. Both paths are relative to the server root. The new path follows the same rules as write_file: ${CODE_FILES_NOTE} The one exception: to disable or re-enable a plugin, a plain NAME.jar can move, keeping its name, between plugins/ and plugins/disabled/ (created if missing) or old-jars-1.17.1/; the plugin changes on the next restart.`,
       inputSchema: { server: serverArg, from: pathArg("Current path"), to: pathArg("New path") },
       annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },

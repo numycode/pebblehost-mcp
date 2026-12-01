@@ -220,7 +220,7 @@ test("an access token from the flow runs PebbleHost tools over Streamable HTTP, 
     }),
   );
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 34);
+  assert.equal(tools.length, 35);
   assert.ok(!tools.some((t) => t.name === "upload_local_file"), "remote clients can't read files on this machine");
   const result = await client.callTool({ name: "read_file", arguments: { path: "server.properties" } });
   assert.deepEqual(result.content, [{ type: "text", text: "motd=KetchupNet\n" }]);

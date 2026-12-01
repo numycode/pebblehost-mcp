@@ -1,7 +1,7 @@
 // The rank guard: console blocklist, LuckPerms command builders, node blocklist, and protected files.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkConsoleCommand, GROUP, isBlockedNode, isProtectedPath, isSecretPath, luckperms, NODE, redactSecrets, restoreRedacted } from "../src/guard.js";
+import { checkConsoleCommand, checkJarMove, checkSendCommand, GROUP, isBlockedNode, isProtectedPath, isSecretPath, luckperms, NODE, redactSecrets, restoreRedacted } from "../src/guard.js";
 
 test("console commands that could assign ranks or op are refused, however they are written", () => {
   const refused = [
@@ -164,4 +164,22 @@ test("secret values are redacted with the key kept, and restored only into uncha
   assert.throws(() => restoreRedacted(shown.replace("b: 2\n  password: [redacted]\n", ""), original), /Refused/);
   assert.throws(() => restoreRedacted("password: [redacted]", undefined), /Refused/);
   assert.equal(restoreRedacted("no placeholder", undefined), "no placeholder");
+});
+
+test("send_command input is one line, without a leading slash, and never a rank or owner command", () => {
+  assert.equal(checkSendCommand("/plugins"), "plugins");
+  assert.equal(checkSendCommand("  //viaversion list "), "viaversion list");
+  for (const ok of ["whitelist on", "whitelist add Steve", "authme help", "say restarting soon", "kick Steve bye"]) assert.doesNotThrow(() => checkSendCommand(ok), ok);
+  for (const bad of ["", " ", "/", "a\nb", "a\rb", "a\tb", "a\u0000", "x".repeat(501), "op Steve", "minecraft:deop Steve", "Stop", "minecraft:restart", "reload", "rl", "bukkit:reload confirm", "ban-ip 1.2.3.4", "pardon-ip 1.2.3.4", "whitelist off", "authme password a b", "authmereloaded:authme unregister a", "lp user Steve permission set *", "lp group builder info", "luckperms:lp listgroups", "execute run say x"]) {
+    assert.throws(() => checkSendCommand(bad), /Refused/, JSON.stringify(bad));
+  }
+});
+
+test("jar moves are limited to plain names between plugins/ and its disabled folders", () => {
+  assert.equal(checkJarMove("plugins/a.yml", "plugins/b.yml"), undefined, "moves without code files aren't jar moves");
+  assert.equal(checkJarMove("plugins/LuckPerms-5.4.jar", "plugins/disabled/LuckPerms-5.4.jar"), "plugins/disabled");
+  assert.equal(checkJarMove("old-jars-1.17.1/x.jar", "plugins/x.jar"), "plugins");
+  for (const [from, to] of [["plugins/a.jar", "plugins/b.jar"], ["plugins/.jar", "plugins/disabled/.jar"], ["plugins/a.tar.jar", "plugins/disabled/a.tar.jar"], ["plugins/disabled/a.jar", "plugins/disabled/a.jar"]]) {
+    assert.throws(() => checkJarMove(from, to), /Refused/, `${from} -> ${to}`);
+  }
 });

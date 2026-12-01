@@ -3,6 +3,8 @@ import WebSocket from "ws";
 import {
   checkConsoleCommand,
   checkFileTarget,
+  checkJarMove,
+  JAR_FOLDERS,
   checkFolderTarget,
   checkSecretPath,
   checkWritablePath,
@@ -294,7 +296,15 @@ export class PebbleHostClient {
   async renameFile(server: string, from: string, to: string): Promise<void> {
     checkWritablePath(from);
     checkSecretPath(from);
-    checkFileTarget(to);
+    // Jars move only to disable or re-enable a plugin (see checkJarMove); every other target is checked like a write.
+    const jarDestination = checkJarMove(from, to);
+    if (jarDestination === undefined) checkFileTarget(to);
+    if (jarDestination === JAR_FOLDERS.disabled) {
+      const entries = await this.listFiles(server, JAR_FOLDERS.plugins);
+      if (!entries.some((e) => e.type === "directory" && e.name === "disabled")) {
+        await this.request("POST", this.filesPath(server, "create-folder"), { root: `/${JAR_FOLDERS.plugins}`, name: "disabled" });
+      }
+    }
     await this.request("PUT", this.filesPath(server, "rename"), {
       root: "/",
       files: [{ from: relative(from), to: relative(to) }],

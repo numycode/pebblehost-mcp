@@ -17,6 +17,8 @@ let panelUrl = "";
 let running = true;
 // When set, the console prints nothing for commands, as when output only reaches the log file.
 let silent = false;
+// Folders the fake panel lists in plugins/.
+const pluginDirs: string[] = [];
 const commands: string[] = [];
 const sockets = new Set<(line: string) => void>();
 const wsOrigins: string[] = [];
@@ -62,7 +64,11 @@ const http = createServer(async (req, res) => {
     return json(204);
   }
   const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
-  if (["files/upload", "files/compress", "files/extract", "files/pull"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
+  if (rest === "files/list") {
+    const dirs = url.searchParams.get("directory") === "plugins" ? pluginDirs : [];
+    return json(200, { object: "list", data: dirs.map((name) => ({ attributes: { name, is_file: false, size: 0 } })) });
+  }
+  if (["files/upload", "files/compress", "files/extract", "files/pull", "files/rename", "files/create-folder"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
     const raw = req.method === "GET" ? "" : await body(req);
     calls.push({ method: req.method ?? "", path: rest, body: raw ? JSON.parse(raw) : undefined });
     if (rest === "files/upload") return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/upload?token=signed` } });
@@ -309,7 +315,7 @@ test("no tool can send a raw console command, and the lp_* tools send only the c
   const mcp = new Client({ name: "test", version: "0" });
   await mcp.connect(clientSide);
   const names = (await mcp.listTools()).tools.map((t) => t.name);
-  for (const gone of ["send_command", "extract_archive", "velocity_logs", "velocity_restart"]) assert.ok(!names.includes(gone), gone);
+  for (const gone of ["extract_archive", "velocity_logs", "velocity_restart"]) assert.ok(!names.includes(gone), gone);
 
   commands.length = 0;
   const set = await mcp.callTool({
@@ -556,4 +562,77 @@ test("a command's output starts after its own echo and stops at another command'
   assert.deepEqual(ownCommandLines(["Groups: default", "[12:00:00 INFO]: Steve issued server command: /spawn", "Teleporting"], "lp listgroups"), ["Groups: default"]);
   assert.deepEqual(ownCommandLines(["a", "b"], "list"), ["a", "b"]);
   assert.deepEqual(ownCommandLines(["[12:00:00 INFO]: <Steve> > hi", "b"], "list"), ["[12:00:00 INFO]: <Steve> > hi", "b"]);
+});
+
+test("send_command runs one checked command and returns its own redacted output", async () => {
+  running = true;
+  silent = false;
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(client).connect(serverSide);
+  const mcp = new Client({ name: "test", version: "0" });
+  await mcp.connect(clientSide);
+  const tool = (await mcp.listTools()).tools.find((t) => t.name === "send_command")!;
+  assert.match(tool.description!, /^DESTRUCTIVE:/);
+  assert.equal(tool.annotations?.destructiveHint, true);
+  const out = (r: Awaited<ReturnType<typeof mcp.callTool>>) => (r.content as Array<{ text: string }>)[0].text;
+
+  commands.length = 0;
+  const ok = await mcp.callTool({ name: "send_command", arguments: { command: "/viaversion list", wait_seconds: 1 } });
+  assert.equal(out(ok), "> viaversion list\n[12:00:01 INFO]: ran viaversion list");
+  const secret = await mcp.callTool({ name: "send_command", arguments: { command: "say token: abc123", wait_seconds: 1 } });
+  assert.equal(out(secret), "> say token: abc123\n[12:00:01 INFO]: ran say token: [redacted]");
+  assert.deepEqual(commands, ["viaversion list", "say token: abc123"]);
+
+  for (const command of ["", "  /  ", "say a\nop Steve", "say a\r", "op Steve", "/deop Steve", "minecraft:op Steve", "stop", "restart", "reload confirm", "rl", "ban-ip 1.2.3.4", "pardon-ip 1.2.3.4", "WHITELIST OFF", "lp user Steve permission set *", "luckperms:lp user Steve parent set admin", "authme password Steve x", "authme unregister Steve", "execute run op Steve", "promote Steve"]) {
+    const refused = await mcp.callTool({ name: "send_command", arguments: { command, wait_seconds: 1 } });
+    assert.equal(refused.isError, true, JSON.stringify(command));
+  }
+  assert.equal(commands.length, 2, "refused commands never reach the panel");
+  await mcp.close();
+});
+
+test("move_file moves a plain NAME.jar between plugins/ and plugins/disabled/ or old-jars-1.17.1/, and nothing else", async () => {
+  calls.length = 0;
+  pluginDirs.length = 0;
+  await client.renameFile("5f1680e2", "plugins/ViaVersion-5.0.3.jar", "plugins/disabled/ViaVersion-5.0.3.jar");
+  assert.deepEqual(calls.map((c) => [c.path, c.body]), [
+    ["files/create-folder", { root: "/plugins", name: "disabled" }],
+    ["files/rename", { root: "/", files: [{ from: "plugins/ViaVersion-5.0.3.jar", to: "plugins/disabled/ViaVersion-5.0.3.jar" }] }],
+  ]);
+  pluginDirs.push("disabled");
+  calls.length = 0;
+  await client.renameFile("5f1680e2", "plugins/Geyser.jar", "plugins/disabled/Geyser.jar");
+  await client.renameFile("5f1680e2", "plugins/disabled/Geyser.jar", "plugins/Geyser.jar");
+  await client.renameFile("5f1680e2", "plugins/Old.jar", "old-jars-1.17.1/Old.jar");
+  await client.renameFile("5f1680e2", "/old-jars-1.17.1/Old.jar", "plugins/Old.jar");
+  assert.deepEqual(calls.map((c) => c.path), ["files/rename", "files/rename", "files/rename", "files/rename"], "no folder created when it exists");
+
+  calls.length = 0;
+  for (const [from, to] of [
+    ["plugins/A.jar", "plugins/disabled/B.jar"],
+    ["plugins/x.zip.jar", "plugins/disabled/x.zip.jar"],
+    ["plugins/x.jar.jar", "plugins/disabled/x.jar.jar"],
+    ["plugins/X.JAR", "plugins/disabled/X.JAR"],
+    ["plugins/x.jar.", "plugins/disabled/x.jar."],
+    ["plugins/x%2Ejar", "plugins/disabled/x%2Ejar"],
+    ["plugins/sub/x.jar", "plugins/disabled/x.jar"],
+    ["world/x.jar", "plugins/x.jar"],
+    ["plugins/x.jar", "plugins/disabled/sub/x.jar"],
+    ["plugins/disabled/x.jar", "old-jars-1.17.1/x.jar"],
+    ["plugins/x.jar", "x.jar"],
+    ["plugins/x.zip", "plugins/disabled/x.zip"],
+    ["plugins/x.jar", "plugins/disabled/x.yml"],
+    ["plugins/x.yml", "plugins/disabled/x.jar"],
+    ["plugins/disabled/../x.jar", "plugins/x.jar"],
+    ["plugins\\x.jar", "plugins\\disabled\\x.jar"],
+  ]) {
+    await assert.rejects(client.renameFile("5f1680e2", from, to), /Refused|Invalid path/, `${from} -> ${to}`);
+  }
+  // plugins/disabled/ still takes only config files, and jars are never written or uploaded there.
+  await assert.rejects(client.writeFile("5f1680e2", "plugins/disabled/notes.txt", "x"), /only config files/);
+  await assert.rejects(client.renameFile("5f1680e2", "notes.txt", "plugins/disabled/notes.txt"), /only config files/);
+  await assert.rejects(client.writeFile("5f1680e2", "plugins/disabled/x.jar", "x"), /Refused/);
+  await assert.rejects(client.uploadFile("5f1680e2", "x.jar", new Uint8Array(1), "plugins/disabled"), /Refused/);
+  assert.equal(calls.length, 0);
+  await client.writeFile("5f1680e2", "plugins/disabled/x.yml", "ok");
 });

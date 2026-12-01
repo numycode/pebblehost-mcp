@@ -294,3 +294,60 @@ export function restoreRedacted(content: string, original: string | undefined): 
     })
     .join("\n");
 }
+
+/** Commands send_command refuses because they need the owner directly; first word, namespace removed. */
+const OWNER_COMMANDS = new Set(["op", "deop", "stop", "restart", "reload", "rl", "ban-ip", "pardon-ip"]);
+
+/**
+ * Checks a send_command command and returns it without a leading slash. Refuses empty or multi-line
+ * input, the rank guard's commands (checkConsoleCommand), and commands that need the owner.
+ */
+export function checkSendCommand(input: string): string {
+  if (/[\u0000-\u001f\u007f]/.test(input)) throw new Error("Refused: send one command on one line, without control characters.");
+  const command = input.trim().replace(/^\/+/, "").trim();
+  if (!command) throw new Error("Refused: the command is empty.");
+  if (command.length > 500) throw new Error("Refused: the command is longer than 500 characters.");
+  checkConsoleCommand(command);
+  const words = command
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/^[a-z0-9_.-]+:/, ""));
+  const [first, second] = words;
+  const owner =
+    OWNER_COMMANDS.has(first) ||
+    (first === "whitelist" && second === "off") ||
+    (["authme", "authmereloaded"].includes(first) && ["password", "unregister", "changepassword"].includes(second));
+  if (owner) throw new Error(`Refused: "${words.slice(0, 2).join(" ")}" needs the owner; ask them to run it in the panel.`);
+  return command;
+}
+
+/** Where a plugin jar may be moved: top-level plugins/, and from or to one of these folders. */
+export const JAR_FOLDERS = { plugins: "plugins", disabled: "plugins/disabled", oldJars: "old-jars-1.17.1" } as const;
+// NAME.jar; dots only before version parts that start with a digit (ViaVersion-5.0.3.jar), so x.zip.jar is refused.
+const PLAIN_JAR = /^[A-Za-z0-9][A-Za-z0-9_+() -]*(?:\.[0-9][A-Za-z0-9_+-]*)*\.jar$/;
+
+/**
+ * For a move that involves an archive or executable, throws unless it moves a plain NAME.jar,
+ * keeping its name, between plugins/ and plugins/disabled/ or old-jars-1.17.1/, and returns the
+ * destination folder. Returns undefined for moves that involve no such file.
+ */
+export function checkJarMove(from: string, to: string): string | undefined {
+  const involves = [from, to].some((p) => isCodeFile(normalizedSegments(p).at(-1) ?? ""));
+  if (!involves) return undefined;
+  const refused = () =>
+    new Error(
+      `Refused: a jar can only be moved, keeping the same plain NAME.jar name, between ${JAR_FOLDERS.plugins}/ and ${JAR_FOLDERS.disabled}/ or ${JAR_FOLDERS.oldJars}/.`,
+    );
+  const split = (p: string) => {
+    if (p.includes("\\")) throw refused();
+    const parts = p.split("/").filter((s) => s && s !== ".");
+    return { dir: parts.slice(0, -1).join("/"), name: parts.at(-1) ?? "" };
+  };
+  const a = split(from);
+  const b = split(to);
+  if (a.name !== b.name || !PLAIN_JAR.test(a.name)) throw refused();
+  const others: string[] = [JAR_FOLDERS.disabled, JAR_FOLDERS.oldJars];
+  const allowed = (a.dir === JAR_FOLDERS.plugins && others.includes(b.dir)) || (b.dir === JAR_FOLDERS.plugins && others.includes(a.dir));
+  if (!allowed) throw refused();
+  return b.dir;
+}
