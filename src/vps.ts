@@ -2,6 +2,7 @@
 // accepts only "logs" or "restart"; this side sends exactly one of those two words and nothing else.
 import { execFile } from "node:child_process";
 import { isIP } from "node:net";
+import { redactSecrets } from "./guard.js";
 import { cleanConsoleLine } from "./pebblehost.js";
 
 export type VpsCommand = "logs" | "restart";
@@ -70,11 +71,11 @@ const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const IPV6_CANDIDATE = /(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])/g;
 const TOKEN_LIKE = /[A-Za-z0-9_\-+/=]{32,}/g;
 
-/** Removes ANSI colors, IP addresses, and long token-like strings (keys, JWT parts, UUIDs) from log text. */
+/** Removes ANSI colors, secret key=value values, IP addresses, and long token-like strings (keys, JWT parts, UUIDs) from log text. */
 export function redactLogs(text: string): string {
   return text
     .split("\n")
-    .map(cleanConsoleLine)
+    .map((line) => redactSecrets(cleanConsoleLine(line)))
     .join("\n")
     .replace(IPV4, "[ip]")
     .replace(IPV6_CANDIDATE, (m) => (isIP(m) === 6 ? "[ip]" : m))

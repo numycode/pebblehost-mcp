@@ -1,7 +1,7 @@
 // The rank guard: console blocklist, LuckPerms command builders, node blocklist, and protected files.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkConsoleCommand, GROUP, isBlockedNode, isProtectedPath, luckperms, NODE } from "../src/guard.js";
+import { checkConsoleCommand, GROUP, isBlockedNode, isProtectedPath, isSecretPath, luckperms, NODE, redactSecrets, restoreRedacted } from "../src/guard.js";
 
 test("console commands that could assign ranks or op are refused, however they are written", () => {
   const refused = [
@@ -128,4 +128,40 @@ test("files that control ranks or op are protected, wherever and however they ar
   for (const path of ["server.properties", "plugins/ops.json", "plugins/EssentialsX/config.yml", "logs/latest.log", "plugins", "world", ""]) {
     assert.ok(!isProtectedPath(path), path);
   }
+});
+
+test("secret paths are matched case-insensitively after normalization", () => {
+  for (const p of ["eagler_forwarding.secret", "EAGLER_FORWARDING.SECRET", "x.secret.", "Secrets/a.txt", "a%2Fsecret.yml", "data.db", "x.SQLITE", "x.sqlite3", "lp.h2.db", "a.h2", "plugins/LuckPerms/config.yml", "plugins/luckperms/CONFIG.YML", "plugins/AuthMe/config.yml", "plugins/BungeeGuard", "plugins/BungeeGuard/x/y.json"]) {
+    assert.ok(isSecretPath(p), p);
+  }
+  for (const p of ["server.properties", "plugins/LuckPerms/yaml-storage/groups/default.yml", "plugins/AuthMe/messages.yml", "plugins/Essentials/config.yml", "database.yml", "logs/latest.log"]) {
+    assert.ok(!isSecretPath(p), p);
+  }
+});
+
+test("secret values are redacted with the key kept, and restored only into unchanged lines", () => {
+  const cases: Array<[string, string]> = [
+    ["management-server-secret=abc", "management-server-secret=[redacted]"],
+    ["management-server-secret=", "management-server-secret="],
+    ["  password: hunter2", "  password: [redacted]"],
+    ["  Passwd : x y z", "  Passwd : [redacted]"],
+    ['"api-key": "k1", ', '"api-key": [redacted]'],
+    ["apikey=1\r", "apikey=[redacted]\r"],
+    ["discord.bot-token: abc", "discord.bot-token: [redacted]"],
+    ["private_key=---", "private_key=[redacted]"],
+    ["credentials: x", "credentials: [redacted]"],
+    ["[12:00:01 INFO]: token=abc", "[12:00:01 INFO]: token=[redacted]"],
+    ["motd=A Minecraft Server", "motd=A Minecraft Server"],
+    ["[12:00:01 INFO]: Steve: my password is cats", "[12:00:01 INFO]: Steve: my password is cats"],
+    ["passwords:", "passwords:"],
+  ];
+  for (const [input, expected] of cases) assert.equal(redactSecrets(input), expected, input);
+
+  const original = "a: 1\n  password: one\nb: 2\n  password: two\n";
+  const shown = redactSecrets(original);
+  assert.equal(restoreRedacted(shown.replace("a: 1", "a: 9"), original), original.replace("a: 1", "a: 9"));
+  // Two same-looking redacted lines with different values: removing one makes the order unknowable.
+  assert.throws(() => restoreRedacted(shown.replace("b: 2\n  password: [redacted]\n", ""), original), /Refused/);
+  assert.throws(() => restoreRedacted("password: [redacted]", undefined), /Refused/);
+  assert.equal(restoreRedacted("no placeholder", undefined), "no placeholder");
 });

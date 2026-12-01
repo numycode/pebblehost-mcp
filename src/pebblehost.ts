@@ -1,6 +1,16 @@
 import { BlockList, isIP } from "node:net";
 import WebSocket from "ws";
-import { checkConsoleCommand, checkFileTarget, checkFolderTarget, checkWritablePath, isCodeFolder } from "./guard.js";
+import {
+  checkConsoleCommand,
+  checkFileTarget,
+  checkFolderTarget,
+  checkSecretPath,
+  checkWritablePath,
+  isCodeFolder,
+  REDACTED,
+  redactSecrets,
+  restoreRedacted,
+} from "./guard.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
 const USER_AGENT = "pebblehost-mcp/0.3.0";
@@ -160,8 +170,14 @@ export class PebbleHostClient {
     }));
   }
 
-  /** Reads a text file. Throws on binary files, which the API returns as raw bytes. */
+  /** Reads a text file, with secret values redacted. Refuses files that may hold secrets. */
   async readFile(server: string, path: string): Promise<string> {
+    checkSecretPath(path);
+    return redactSecrets(await this.readText(server, path));
+  }
+
+  /** The file's real content. Throws on binary files, which the API returns as raw bytes. */
+  private async readText(server: string, path: string): Promise<string> {
     const content = await this.send("GET", this.filesPath(server, "contents", { file: safePath(path) }));
     if (content.includes("\u0000")) {
       throw new Error(`${path} is a binary file; only text files can be read.`);
@@ -169,16 +185,23 @@ export class PebbleHostClient {
     return content;
   }
 
-  /** Creates the file or replaces its whole content. */
+  /** Creates the file or replaces its whole content. Redacted lines read earlier get their real values back. */
   async writeFile(server: string, path: string, content: string): Promise<void> {
     checkFileTarget(path);
+    const original = content.includes(REDACTED) ? await this.readText(server, path).catch(() => undefined) : undefined;
+    await this.writeText(server, path, restoreRedacted(content, original));
+  }
+
+  private async writeText(server: string, path: string, content: string): Promise<void> {
     await this.send("POST", this.filesPath(server, "write", { file: safePath(path) }), undefined, content);
   }
 
   /** Replaces oldText with newText, refusing ambiguous or missing matches so a wrong edit is never written. */
   async editFile(server: string, path: string, oldText: string, newText: string, replaceAll = false): Promise<number> {
     checkFileTarget(path);
-    const content = await this.readFile(server, path);
+    // Matching runs on the redacted text, so whether old_text matches never reveals a hidden value.
+    const raw = await this.readText(server, path);
+    const content = redactSecrets(raw);
     const count = oldText ? content.split(oldText).length - 1 : 0;
     if (count === 0) throw new Error(`The text to replace was not found in ${path}. Read the file and copy the text exactly.`);
     if (count > 1 && !replaceAll) {
@@ -186,7 +209,7 @@ export class PebbleHostClient {
         `The text to replace appears ${count} times in ${path}. Include more surrounding lines to make it unique, or set replace_all.`,
       );
     }
-    await this.writeFile(server, path, content.split(oldText).join(newText));
+    await this.writeText(server, path, restoreRedacted(content.split(oldText).join(newText), raw));
     return count;
   }
 
@@ -197,6 +220,7 @@ export class PebbleHostClient {
 
   async renameFile(server: string, from: string, to: string): Promise<void> {
     checkWritablePath(from);
+    checkSecretPath(from);
     checkFileTarget(to);
     await this.request("PUT", this.filesPath(server, "rename"), {
       root: "/",
@@ -245,6 +269,7 @@ export class PebbleHostClient {
       throw new Error("All paths to compress must be in the same folder. Compress the folder that contains them instead.");
     }
     const [root] = parents;
+    paths.forEach(checkSecretPath);
     if (!this.allowsJarsAndArchives) {
       throw new Error("compress_files is off: it creates archives. Set PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true to allow it.");
     }
@@ -269,6 +294,7 @@ export class PebbleHostClient {
   }
 
   async fileDownloadUrl(server: string, path: string): Promise<string> {
+    checkSecretPath(path);
     const { attributes } = await this.request<{ attributes: { url: string } }>(
       "GET",
       this.filesPath(server, "download", { file_path: safePath(path) }),
@@ -457,7 +483,7 @@ export class PebbleHostClient {
         ws.on("error", () => {});
         ws.close();
         if (error) reject(error);
-        else resolve({ state, lines: lines.slice(-options.maxLines) });
+        else resolve({ state, lines: lines.slice(-options.maxLines).map(redactSecrets) });
       };
 
       const connectTimer = setTimeout(

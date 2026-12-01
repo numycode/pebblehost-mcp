@@ -1,5 +1,6 @@
 // Startup settings (jar, version, Java, flags) and server software versions.
 import { z } from "zod";
+import { isSecretKey, REDACTED } from "../guard.js";
 import { DESTRUCTIVE, serverArg, text, type ToolContext } from "./shared.js";
 
 export function registerSettingsTools({ server, client }: ToolContext) {
@@ -20,8 +21,8 @@ export function registerSettingsTools({ server, client }: ToolContext) {
           key: v.env_variable,
           name: v.name,
           description: v.description,
-          value: v.server_value ?? v.default_value,
-          default: v.default_value,
+          value: isSecretKey(v.env_variable) ? REDACTED : (v.server_value ?? v.default_value),
+          default: isSecretKey(v.env_variable) ? REDACTED : v.default_value,
           options: v.dropdown_options?.length ? v.dropdown_options : undefined,
           editable: v.is_editable,
           rules: v.rules,

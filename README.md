@@ -56,6 +56,13 @@ Claude can never assign ranks or op:
 - Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/` or a protected folder). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.
 - Still possible, so watch for it: `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
 
+### Secrets
+
+- File tools never read, download, change, move, or restore files that may hold secrets: any path with `secret` in a folder or file name (such as `eagler_forwarding.secret`), databases (`.db`, `.sqlite`, `.h2*`), `plugins/LuckPerms/config.yml`, `plugins/AuthMe/config.yml`, and everything in `plugins/BungeeGuard/`. Names are matched case-insensitively after decoding and normalizing the path. `list_files` still shows the names.
+- File, console, and log text (`read_file`, `read_console`, `list_players`, the `lp_*` tools, `velocity_logs`) has the value of every `key=value` or `key: value` line redacted when the key contains `secret`, `password`, `passwd`, `token`, `apikey`, `api-key`, `private`, or `credential`, such as `management-server-secret=[redacted]`. `get_startup_settings` hides the values of startup variables with such names.
+- `edit_file` matches against the redacted text, so a guessed value always reads as not found. When content read with redactions is written back with `write_file` or `edit_file`, unchanged redacted lines get their real values; a `[redacted]` line that was changed or added is refused, so the placeholder never overwrites a real value. To set a new value, write it out in full.
+- Not covered: backups (`get_backup_download_link` gives the whole server, secrets included) and secrets in multi-line values or under other key names.
+
 ### Velocity proxy (VPS)
 
 Only when `VPS_SSH_HOST` is set (see [Velocity VPS tools](#velocity-vps-tools)).

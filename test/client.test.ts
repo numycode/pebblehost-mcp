@@ -362,7 +362,7 @@ test("no file tool creates archives or executable code, and plugins/ takes only 
   await assert.rejects(client.renameFile("5f1680e2", "a.yml", "plugins/x.jar\n.yml"), /control characters/);
 
   // In plugins/, only config files; the plugins folder itself can't be replaced.
-  for (const path of ["plugins/notes.txt", "plugins/Foo/data", "plugins/Foo/script.sk", "plugins/x.yml.bak", "plugins/Foo/x.db"]) {
+  for (const path of ["plugins/notes.txt", "plugins/Foo/data", "plugins/Foo/script.sk", "plugins/x.yml.bak", "plugins/Foo/x.dat"]) {
     await assert.rejects(client.writeFile("5f1680e2", path, "x"), /only config files/, path);
   }
   await assert.rejects(client.renameFile("5f1680e2", "jars", "plugins"), /plugins folder itself/);
@@ -419,4 +419,70 @@ test("compress_files and jar uploads appear only with the opt-in, marked DESTRUC
     assert.equal(tool.annotations?.destructiveHint, true, name);
   }
   assert.match(on.get("restore_backup")!.description!, /old ops .*LuckPerms/);
+});
+
+test("secret files are never read or changed, and secret values are redacted from file and console text", async () => {
+  calls.length = 0;
+  const writesBefore = writes.length;
+  for (const path of [
+    "eagler_forwarding.secret",
+    "/Eagler_Forwarding.SECRET.",
+    "plugins/EaglercraftXServer/secret.yml",
+    "secrets/notes.txt",
+    "plugins/LuckPerms/luckperms-h2.mv.db",
+    "world/data.sqlite",
+    "x.h2",
+    "plugins/LuckPerms/config.yml",
+    "plugins/AuthMe/config.yml",
+    "plugins/BungeeGuard/token.yml",
+    "plugins/bungeeguard/other.txt",
+    "eagler_forwarding%2Esecret",
+  ]) {
+    await assert.rejects(client.readFile("5f1680e2", path), /may hold secrets/, path);
+    await assert.rejects(client.fileDownloadUrl("5f1680e2", path), /may hold secrets/, path);
+    await assert.rejects(client.renameFile("5f1680e2", path, "copy.txt"), /Refused/, path);
+    await assert.rejects(client.writeFile("5f1680e2", path, "x"), /Refused/, path);
+    await assert.rejects(client.editFile("5f1680e2", path, "a", "b"), /Refused/, path);
+    await assert.rejects(client.restoreFiles("5f1680e2", [path]), /Refused/, path);
+  }
+  await assert.rejects(client.renameFile("5f1680e2", "notes.txt", "my.secret.txt"), /may hold secrets/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/f", "/", "a.secret"), /may hold secrets/);
+  await assert.rejects(client.uploadFile("5f1680e2", "token.secret", new Uint8Array(1), "/"), /may hold secrets/);
+  const archives = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true });
+  await assert.rejects(archives.compressFiles("5f1680e2", ["eagler_forwarding.secret", "world"]), /may hold secrets/);
+  assert.equal(calls.length, 0);
+  assert.equal(writes.length, writesBefore);
+
+  const real = "motd=Hi\nmanagement-server-secret=s3cr3t-value\nrcon.password = hunter2\nmax-players=20\n";
+  files.set("server.properties", real);
+  const shown = await client.readFile("5f1680e2", "server.properties");
+  assert.equal(shown, "motd=Hi\nmanagement-server-secret=[redacted]\nrcon.password = [redacted]\nmax-players=20\n");
+
+  // edit_file matches against the redacted text, so guessing a value always reads "not found".
+  await assert.rejects(client.editFile("5f1680e2", "server.properties", "secret=s3cr3t-value", "secret=x"), /not found/);
+  await assert.rejects(client.editFile("5f1680e2", "server.properties", "secret=s3", "secret=x"), /not found/);
+  // Editing another line keeps the real hidden values.
+  await client.editFile("5f1680e2", "server.properties", "max-players=20", "max-players=50");
+  assert.equal(files.get("server.properties"), real.replace("max-players=20", "max-players=50"));
+  // Changing a redacted line, or adding [redacted] somewhere new, is refused.
+  await assert.rejects(client.editFile("5f1680e2", "server.properties", "secret=[redacted]", "secret=[redacted]2"), /Refused/);
+  await assert.rejects(client.editFile("5f1680e2", "server.properties", "motd=Hi", "motd=[redacted]"), /Refused/);
+  // Setting a new value the model knows is allowed.
+  await client.editFile("5f1680e2", "server.properties", "rcon.password = [redacted]", "rcon.password = newpass");
+  assert.match(files.get("server.properties")!, /rcon\.password = newpass\n/);
+  assert.match(files.get("server.properties")!, /management-server-secret=s3cr3t-value\n/);
+
+  // write_file of read-back content restores the hidden values; a placeholder alone never lands.
+  const read = await client.readFile("5f1680e2", "server.properties");
+  await client.writeFile("5f1680e2", "server.properties", read.replace("motd=Hi", "motd=Hello"));
+  assert.match(files.get("server.properties")!, /^motd=Hello\nmanagement-server-secret=s3cr3t-value\n/);
+  await assert.rejects(client.writeFile("5f1680e2", "server.properties", "management-server-secret=[redacted]x\n"), /Refused/);
+  await assert.rejects(client.writeFile("5f1680e2", "new.properties", "api-key=[redacted]\n"), /Refused/);
+  assert.ok(!files.has("new.properties"));
+
+  // Console output is redacted too.
+  running = true;
+  silent = false;
+  const capture = await client.captureConsole("5f1680e2", { command: "say token: abc123", history: false, waitMs: 300, maxLines: 10 });
+  assert.deepEqual(capture.lines, ["[12:00:01 INFO]: ran say token: [redacted]"]);
 });

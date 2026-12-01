@@ -192,6 +192,7 @@ export interface FileTargetOptions {
  */
 export function checkFileTarget(path: string, { allowPluginJar = false }: FileTargetOptions = {}): void {
   checkWritablePath(path);
+  checkSecretPath(path);
   const segments = normalizedSegments(path);
   const name = segments.at(-1) ?? "";
   const inPlugins = segments[0] === "plugins";
@@ -216,4 +217,80 @@ export function checkFolderTarget(path: string): void {
 export function isCodeFolder(path: string): boolean {
   const segments = normalizedSegments(path);
   return segments[0] === "plugins" || isProtectedPath(path);
+}
+
+/**
+ * True when a file may hold secrets, so no tool reads, downloads, or changes it (list_files still
+ * shows its name): any path with "secret" in a folder or file name, databases (.db, .sqlite, .h2*),
+ * the LuckPerms and AuthMe configs, and everything in plugins/BungeeGuard.
+ */
+export function isSecretPath(path: string): boolean {
+  const segments = normalizedSegments(path);
+  const exts = extensions(segments.at(-1) ?? "");
+  const joined = segments.join("/");
+  return (
+    segments.some((s) => s.includes("secret")) ||
+    exts.some((e) => e === "db" || e.startsWith("sqlite") || e.startsWith("h2")) ||
+    joined === "plugins/luckperms/config.yml" ||
+    joined === "plugins/authme/config.yml" ||
+    (segments[0] === "plugins" && segments[1] === "bungeeguard")
+  );
+}
+
+export function checkSecretPath(path: string): void {
+  if (isSecretPath(path)) {
+    throw new Error(
+      `Refused: ${path} may hold secrets (secret files, databases, LuckPerms, AuthMe, or BungeeGuard config), so this MCP server never reads or changes it.`,
+    );
+  }
+}
+
+export const REDACTED = "[redacted]";
+const SECRET_WORDS = "secret|password|passwd|token|api[-_]?key|private|credential";
+const SECRET_KEY = new RegExp(SECRET_WORDS, "i");
+// A key containing one of the words, an optional closing quote, then = or :, then a value.
+const SECRET_LINE = new RegExp(`^(.*?[\\w.-]*(?:${SECRET_WORDS})[\\w.-]*["']?\\s*[:=]\\s*)(\\S[^\\r\\n]*)(\\r?)$`, "i");
+
+/** True when a setting's name suggests a secret value. */
+export const isSecretKey = (key: string) => SECRET_KEY.test(key);
+
+/** Replaces the value of every key=value or key: value line whose key looks secret, keeping the key. */
+export function redactSecrets(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.replace(SECRET_LINE, (_, key: string, _value: string, cr: string) => `${key}${REDACTED}${cr}`))
+    .join("\n");
+}
+
+/**
+ * Puts the real values back into content that was read with redactions, from the file's current
+ * content. A line with [redacted] must be a redacted line of the current file, unchanged; anything
+ * else (a new or edited redacted line, or duplicates that can't be told apart) is refused, so a
+ * placeholder never overwrites a real value.
+ */
+export function restoreRedacted(content: string, original: string | undefined): string {
+  if (!content.includes(REDACTED)) return content;
+  const hidden = new Map<string, string[]>();
+  for (const raw of (original ?? "").split("\n")) {
+    const shown = redactSecrets(raw);
+    if (shown.includes(REDACTED)) hidden.set(shown, [...(hidden.get(shown) ?? []), raw]);
+  }
+  const refused = () =>
+    new Error(
+      `Refused: the content has ${REDACTED} where a hidden value was, and it doesn't match an unchanged redacted line of the current file. Keep redacted lines exactly as read, or have the user change secret values in the panel.`,
+    );
+  const lines = content.split("\n");
+  for (const [shown, raws] of hidden) {
+    const uses = lines.filter((l) => l === shown).length;
+    // Same-looking lines with different values can only be restored in order if none was added or removed.
+    if (uses && new Set(raws).size > 1 && uses !== raws.length) throw refused();
+  }
+  return lines
+    .map((line) => {
+      if (!line.includes(REDACTED)) return line;
+      const raws = hidden.get(line);
+      if (!raws?.length) throw refused();
+      return raws.length > 1 ? raws.shift()! : raws[0];
+    })
+    .join("\n");
 }
