@@ -328,14 +328,16 @@ export class PebbleHostClient {
   private async checkServerJarArchive(server: string, name: string, folder: string): Promise<void> {
     const root = await this.listAttributes(server, "/");
     const jar = root.find((a) => a.name === name);
-    if (!jar || isDirectory(jar) || jar.is_symlink) throw new Error(`Refused: ${name} is not a regular file in the server root.`);
+    if (!jar || isDirectory(jar) || jar.is_symlink === true) throw new Error(`Refused: ${name} is not a regular file in the server root.`);
+    checkSymlinkConfirmed(jar);
     const dir = root.find((a) => a.name === folder);
     if (!dir) {
       if (folder !== "old-jars") throw new Error(`Refused: ${folder}/ does not exist.`);
       await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: folder });
       return;
     }
-    if (!isDirectory(dir) || dir.is_symlink) throw new Error(`Refused: ${folder} is not a regular folder.`);
+    if (!isDirectory(dir) || dir.is_symlink === true) throw new Error(`Refused: ${folder} is not a regular folder.`);
+    checkSymlinkConfirmed(dir);
     if ((await this.listAttributes(server, folder)).some((a) => a.name === name)) {
       throw new Error(`Refused: ${folder}/${name} already exists; move_file never overwrites it.`);
     }
@@ -697,7 +699,13 @@ interface FileAttributes {
   mime?: string | null;
   mimetype?: string | null;
   is_file?: boolean;
-  is_symlink?: boolean;
+  // Typed unknown: the panel is not confirmed to send it, so only a boolean false counts as "not a symlink".
+  is_symlink?: unknown;
+}
+
+/** Fails closed: an entry is only treated as not a symlink when the panel says is_symlink is exactly false. */
+function checkSymlinkConfirmed(a: FileAttributes): void {
+  if (a.is_symlink !== false) throw new Error(`Refused: symlink status could not be confirmed for ${a.name}.`);
 }
 
 function isDirectory(a: FileAttributes): boolean {

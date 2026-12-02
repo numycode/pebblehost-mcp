@@ -20,7 +20,7 @@ let silent = false;
 // Folders the fake panel lists in plugins/.
 const pluginDirs: string[] = [];
 // Raw entries the fake panel lists in other folders, by directory query.
-const listings = new Map<string, Array<{ name: string; is_file: boolean; is_symlink?: boolean }>>();
+const listings = new Map<string, Array<{ name: string; is_file: boolean; is_symlink?: unknown }>>();
 const commands: string[] = [];
 const sockets = new Set<(line: string) => void>();
 const wsOrigins: string[] = [];
@@ -646,7 +646,7 @@ test("move_file archives a root paper-*.jar without overwriting or following sym
   const move = (to: string, from = jar) => client.renameFile("5f1680e2", from, to);
   try {
     calls.length = 0;
-    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars-1.17.1", is_file: false }]);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars-1.17.1", is_file: false, is_symlink: false }]);
     await move(`old-jars/${jar}`);
     assert.deepEqual(calls.map((c) => [c.path, c.body]), [
       ["files/create-folder", { root: "/", name: "old-jars" }],
@@ -654,7 +654,7 @@ test("move_file archives a root paper-*.jar without overwriting or following sym
     ]);
 
     calls.length = 0;
-    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: false }, { name: "old-jars-1.17.1", is_file: false }]);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars", is_file: false, is_symlink: false }, { name: "old-jars-1.17.1", is_file: false, is_symlink: false }]);
     listings.set("old-jars", [{ name: "paper-1.20.jar", is_file: true }]);
     listings.set("old-jars-1.17.1", []);
     await move(`old-jars/${jar}`);
@@ -667,17 +667,26 @@ test("move_file archives a root paper-*.jar without overwriting or following sym
     listings.set("old-jars", [{ name: jar, is_file: false }]);
     await assert.rejects(move(`old-jars/${jar}`), /already exists/);
     listings.set("old-jars", []);
-    listings.set("/", [{ name: jar, is_file: true, is_symlink: true }, { name: "old-jars", is_file: false }]);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: true }, { name: "old-jars", is_file: false, is_symlink: false }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
-    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: false, is_symlink: true }]);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars", is_file: false, is_symlink: true }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular folder/);
-    listings.set("/", [{ name: jar, is_file: true }, { name: "old-jars", is_file: true }]);
+    // Fails closed: only is_symlink exactly false passes, for the jar and for the folder.
+    for (const is_symlink of [undefined, null, "false", 0, true, "true", 1]) {
+      const unconfirmed = is_symlink !== true;
+      const entry = is_symlink === undefined ? {} : { is_symlink };
+      listings.set("/", [{ name: jar, is_file: true, ...entry }, { name: "old-jars", is_file: false, is_symlink: false }]);
+      await assert.rejects(move(`old-jars/${jar}`), unconfirmed ? /symlink status could not be confirmed/ : /not a regular file/, `jar ${String(is_symlink)}`);
+      listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars", is_file: false, ...entry }]);
+      await assert.rejects(move(`old-jars/${jar}`), unconfirmed ? /symlink status could not be confirmed/ : /not a regular folder/, `folder ${String(is_symlink)}`);
+    }
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars", is_file: true, is_symlink: false }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular folder/);
-    listings.set("/", [{ name: jar, is_file: true }]);
+    listings.set("/", [{ name: jar, is_file: true, is_symlink: false }]);
     await assert.rejects(move(`old-jars-1.17.1/${jar}`), /does not exist/);
-    listings.set("/", [{ name: jar, is_file: false }, { name: "old-jars", is_file: false }]);
+    listings.set("/", [{ name: jar, is_file: false, is_symlink: false }, { name: "old-jars", is_file: false, is_symlink: false }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
-    listings.set("/", [{ name: "old-jars", is_file: false }]);
+    listings.set("/", [{ name: "old-jars", is_file: false, is_symlink: false }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
     for (const [from, to] of [
       [jar, `old-jars/paper-1.21.5.jar`],
