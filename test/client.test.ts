@@ -6,7 +6,10 @@ import { after, before, test } from "node:test";
 import { WebSocketServer } from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
+import { createHash } from "node:crypto";
+import { deflateRawSync } from "node:zlib";
+import { loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
+import { fetchAllowed, PluginUpdater, SOURCE_HOSTS } from "../src/plugin-updater.js";
 import { createMcpServer } from "../src/server.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
@@ -28,6 +31,19 @@ const files = new Map<string, string>();
 const writes: Array<{ contentType: string }> = [];
 const calls: Array<{ method: string; path: string; body?: any }> = [];
 const uploads: Array<{ directory: string | null; name: string; content: string }> = [];
+// A small file system for binary files and folders, used by the plugin updater tests.
+const binFiles = new Map<string, Buffer>();
+const dirs = new Set<string>();
+// Extra attributes merged into a listed entry, by path (such as an unconfirmed is_symlink).
+const attrOverride = new Map<string, Record<string, unknown>>();
+// Console lines printed for a command instead of "ran COMMAND".
+const consoleReplies = new Map<string, string[]>();
+const powers: string[] = [];
+let onPower: ((signal: string) => void) | undefined;
+let uploadMode = "ok" as "ok" | "fail" | "corrupt";
+const norm = (p: string) => p.replace(/^\/+|\/+$/g, "");
+const parentOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 const backups = [
   { id: 11, uuid: "aaaaaaaa-0000-0000-0000-000000000011", name: "old", is_exported: false },
   { id: 12, uuid: "bbbbbbbb-0000-0000-0000-000000000012", name: "new", is_exported: true },
@@ -45,8 +61,19 @@ const http = createServer(async (req, res) => {
       headers: { "Content-Type": req.headers["content-type"] ?? "" },
     }).formData();
     const file = form.get("files") as File;
+    if (uploadMode === "fail") return json(500, { errors: [{ code: "UploadFailed", status: "500", detail: "disk full" }] });
     uploads.push({ directory: url0.searchParams.get("directory"), name: file.name, content: await file.text() });
+    const bytes = Buffer.from(await file.arrayBuffer());
+    const path = [norm(url0.searchParams.get("directory") ?? ""), file.name].filter(Boolean).join("/");
+    binFiles.set(path, uploadMode === "corrupt" ? Buffer.concat([bytes, Buffer.from("x")]) : bytes);
     return json(200);
+  }
+  // The signed download link from files/download.
+  if (url0.pathname === "/dl") {
+    const bytes = binFiles.get(url0.searchParams.get("path") ?? "");
+    if (!bytes) return json(404);
+    res.writeHead(200, { "Content-Type": "application/java-archive" });
+    return res.end(bytes);
   }
   if (req.headers.authorization !== `Bearer ${KEY}`) return json(401, { errors: [{ code: "AuthenticationException", status: "401", detail: "Unauthenticated." }] });
   if (req.url === "/api/client/servers/5f1680e2/websocket") {
@@ -69,12 +96,38 @@ const http = createServer(async (req, res) => {
   if (rest === "files/list") {
     const directory = url.searchParams.get("directory") ?? "";
     if (listings.has(directory)) return json(200, { object: "list", data: listings.get(directory)!.map((attributes) => ({ attributes })) });
-    const dirs = directory === "plugins" ? pluginDirs : [];
-    return json(200, { object: "list", data: dirs.map((name) => ({ attributes: { name, is_file: false, size: 0 } })) });
+    const dir = norm(directory);
+    const entries: Array<Record<string, unknown>> = [
+      ...[...dirs].filter((d) => parentOf(d) === dir).map((d) => ({ name: baseName(d), is_file: false, is_symlink: false, size: 0, ...attrOverride.get(d) })),
+      ...[...binFiles].filter(([p]) => parentOf(p) === dir).map(([p, b]) => ({ name: baseName(p), is_file: true, is_symlink: false, size: b.length, ...attrOverride.get(p) })),
+    ];
+    const legacy = (directory === "plugins" ? pluginDirs : []).filter((name) => !entries.some((e) => e.name === name));
+    entries.push(...legacy.map((name) => ({ name, is_file: false, size: 0 })));
+    return json(200, { object: "list", data: entries.map((attributes) => ({ attributes })) });
+  }
+  if (rest === "files/download") {
+    return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/dl?path=${encodeURIComponent(norm(url.searchParams.get("file_path") ?? ""))}` } });
+  }
+  if (rest === "power" && req.method === "POST") {
+    const { signal } = JSON.parse(await body(req));
+    powers.push(signal);
+    onPower?.(signal);
+    return json(204);
   }
   if (["files/upload", "files/compress", "files/extract", "files/pull", "files/rename", "files/create-folder"].includes(rest) || rest.startsWith("backups") || rest.startsWith("schedules")) {
     const raw = req.method === "GET" ? "" : await body(req);
     calls.push({ method: req.method ?? "", path: rest, body: raw ? JSON.parse(raw) : undefined });
+    if (rest === "files/create-folder") dirs.add([norm(calls.at(-1)!.body.root), calls.at(-1)!.body.name].filter(Boolean).join("/"));
+    if (rest === "files/rename") {
+      for (const { from, to } of calls.at(-1)!.body.files) {
+        // Like Wings: a rename never replaces an existing file.
+        if (binFiles.has(to)) return json(400, { errors: [{ code: "FileExists", status: "400", detail: "exists" }] });
+        if (binFiles.has(from)) {
+          binFiles.set(to, binFiles.get(from)!);
+          binFiles.delete(from);
+        }
+      }
+    }
     if (rest === "files/upload") return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/upload?token=signed` } });
     if (rest === "backups" && req.method === "GET") return json(200, { object: "list", data: backups.map((attributes) => ({ object: "backup", attributes })) });
     if (rest === "schedules" && req.method === "POST") return json(200, { attributes: { id: 78, name: "x" } });
@@ -88,7 +141,9 @@ const http = createServer(async (req, res) => {
     commands.push(command);
     // The game answers on the console, after the request returns.
     // Silent: the output only reaches logs/latest.log, as the fallback expects.
-    if (silent) files.set("logs/latest.log", `${files.get("logs/latest.log") ?? ""}[12:00:02 INFO]: ran ${command}\n`);
+    const reply = consoleReplies.get(command);
+    if (reply) setTimeout(() => sockets.forEach((send) => reply.forEach(send)), 50);
+    else if (silent) files.set("logs/latest.log", `${files.get("logs/latest.log") ?? ""}[12:00:02 INFO]: ran ${command}\n`);
     else setTimeout(() => sockets.forEach((send) => send(`\u001b[32m[12:00:01 INFO]: ran ${command}\u001b[0m`)), 50);
     return json(204);
   }
@@ -724,4 +779,436 @@ test("the typed meta tools build prefix and suffix commands, and the writes are 
   assert.equal(bad.isError, true);
   assert.deepEqual(commands, ['lp group builder meta setprefix 100 "&a[Builder] "', "lp group builder meta removesuffix 5", "lp group builder meta info"]);
   await mcp.close();
+});
+
+// Plugin updater, against the fake panel above and fake plugin sources.
+
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+const STAMP = "2026-12-04T12-00-00-000Z";
+const OLD = "2026-11-01T00:00:00Z";
+const MC = "26.3";
+const LP_VERSIONS = "https://api.modrinth.com/v2/project/Vebnzrzj/version";
+
+/** A jar: a zip with deflated entries, such as { "plugin.yml": "name: X\nversion: 1.0\n" }. */
+function zipOf(entries: Record<string, string>): Buffer {
+  const parts: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(entries)) {
+    const raw = Buffer.from(text);
+    const data = deflateRawSync(raw);
+    const n = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(n.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(8, 10);
+    entry.writeUInt32LE(data.length, 20);
+    entry.writeUInt32LE(raw.length, 24);
+    entry.writeUInt16LE(n.length, 28);
+    entry.writeUInt32LE(offset, 42);
+    parts.push(local, n, data);
+    central.push(entry, n);
+    offset += 30 + n.length + data.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(central.length / 2, 8);
+  end.writeUInt16LE(central.length / 2, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cd, end]);
+}
+
+const pluginJar = (name: string, version: string, extra = "") => zipOf({ "plugin.yml": `name: ${name}\nversion: ${version}\nmain: x.Main\n${extra}`, "x/Main.class": "code" });
+const sha = (type: string, b: Buffer) => createHash(type).update(b).digest("hex");
+
+function lpVersion(v: string, bytes: Buffer, o: { type?: string; date?: string; loaders?: string[]; games?: string[]; hash?: string | null; url?: string } = {}) {
+  const filename = `LuckPerms-Bukkit-${v}.jar`;
+  return {
+    version_number: v,
+    version_type: o.type ?? "release",
+    date_published: o.date ?? OLD,
+    loaders: o.loaders ?? ["bukkit", "paper"],
+    game_versions: o.games ?? [MC],
+    files: [{ url: o.url ?? `https://cdn.modrinth.com/data/Vebnzrzj/${filename}`, filename, primary: true, hashes: o.hash === null ? {} : { sha512: o.hash ?? sha("sha512", bytes) } }],
+  };
+}
+
+/** Fake plugin sources: each URL maps to a response; any other URL fails the test. */
+function sources(routes: Record<string, () => Response>) {
+  const fetched: string[] = [];
+  const fetch = async (url: string) => {
+    fetched.push(url);
+    const route = routes[url];
+    if (!route) throw new Error(`unexpected fetch of ${url}`);
+    return route();
+  };
+  return { fetch, fetched };
+}
+const jsonOf = (v: unknown) => () => new Response(JSON.stringify(v));
+const bytesOf = (b: Buffer) => () => new Response(new Uint8Array(b));
+const redirectTo = (location: string) => () => new Response(null, { status: 302, headers: { location } });
+
+const updaterFor = (fetch: (url: string) => Promise<Response>, c = client) =>
+  new PluginUpdater(c, { minAgeHours: 72, fetch, now: () => NOW, restartTimeoutMs: 3000, pollMs: 20, consoleWaitMs: 300 });
+
+/** An empty server with plugins/ and a live console reporting Minecraft 26.3 and no players. */
+function resetServer(installed: Record<string, Buffer> = {}) {
+  binFiles.clear();
+  dirs.clear();
+  attrOverride.clear();
+  listings.clear();
+  calls.length = 0;
+  powers.length = 0;
+  onPower = undefined;
+  uploadMode = "ok";
+  running = true;
+  silent = false;
+  dirs.add("plugins");
+  files.delete("version_history.json");
+  files.set("logs/latest.log", "[11:00:00 INFO]: Done (5.0s)! For help, type \"help\"\n");
+  consoleReplies.clear();
+  consoleReplies.set("version", [`[12:00:01 INFO]: This server is running Paper version ${MC}-12-main@abc (MC: ${MC}) (Implementing API version ${MC}-R0.1-SNAPSHOT)`]);
+  consoleReplies.set("list", ["[12:00:01 INFO]: There are 0 of a max of 20 players online: "]);
+  for (const [jar, bytes] of Object.entries(installed)) binFiles.set(`plugins/${jar}`, bytes);
+}
+
+const LP_OLD = pluginJar("LuckPerms", "5.5.10");
+const LP_NEW = pluginJar("LuckPerms", "5.5.70");
+const lpRoutes = (versions: unknown[], extra: Record<string, () => Response> = {}) => ({
+  [LP_VERSIONS]: jsonOf(versions),
+  "https://cdn.modrinth.com/data/Vebnzrzj/LuckPerms-Bukkit-5.5.70.jar": bytesOf(LP_NEW),
+  ...extra,
+});
+
+test("the plugin updater tools register only with PEBBLEHOST_ENABLE_PLUGIN_UPDATER, which loosens no file guard", async () => {
+  const toolsFor = async (c: PebbleHostClient) => {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createMcpServer(c).connect(serverSide);
+    const mcp = new Client({ name: "test", version: "0" });
+    await mcp.connect(clientSide);
+    const { tools } = await mcp.listTools();
+    await mcp.close();
+    return new Map(tools.map((t) => [t.name, t]));
+  };
+  const off = await toolsFor(client);
+  assert.ok(!off.has("plugin_updates_check") && !off.has("plugin_update"));
+  const updaterClient = new PebbleHostClient(loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PANEL_URL: panelUrl, PEBBLEHOST_SERVER_ID: "5f1680e2", PEBBLEHOST_ENABLE_PLUGIN_UPDATER: "true" }));
+  const on = await toolsFor(updaterClient);
+  assert.equal(on.get("plugin_updates_check")!.annotations?.readOnlyHint, true);
+  assert.match(on.get("plugin_update")!.description!, /^DESTRUCTIVE:/);
+  assert.equal(on.get("plugin_update")!.annotations?.destructiveHint, true);
+  assert.ok(!on.has("compress_files"), "the updater flag does not turn on PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES");
+
+  assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY }).enablePluginUpdater, false);
+  assert.equal(updaterClient.pluginMinAgeHours, 72);
+  assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "24" }).pluginMinAgeHours, 24);
+  assert.throws(() => loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "-1" }), /MIN_AGE_HOURS/);
+
+  // upload_file_from_url and upload_local_file still refuse plugin jars with the updater on.
+  calls.length = 0;
+  await assert.rejects(updaterClient.pullFile("5f1680e2", "https://cdn.modrinth.com/x.jar", "plugins", "LuckPerms.jar"), /Refused/);
+  await assert.rejects(updaterClient.uploadFile("5f1680e2", "LuckPerms.jar", new Uint8Array(1), "plugins"), /Refused/);
+  assert.equal(calls.length, 0);
+});
+
+test("the updater only touches registry jars, and no file tool can write into old-jars/plugins/", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const { fetch, fetched } = sources({});
+  const updater = updaterFor(fetch);
+  await assert.rejects(updater.update("5f1680e2", ["AuctionHousePlugin.jar"], false), /not in the plugin source registry/);
+  await assert.rejects(updater.update("5f1680e2", ["plugins/LuckPerms.jar"], false), /not in the plugin source registry/);
+  await assert.rejects(updater.update("5f1680e2", ["LuckPerms.jar", "LuckPerms.jar"], false), /named twice/);
+  await assert.rejects(client.updaterMove("5f1680e2", "plugins/Evil.jar", `old-jars/plugins/Evil.jar.${STAMP}`), /Refused/);
+  await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", "old-jars/plugins/LuckPerms.jar"), /Refused/);
+  await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", `plugins/disabled/LuckPerms.jar.${STAMP}`), /Refused/);
+  await assert.rejects(client.updaterUploadJar("5f1680e2", "Evil.jar", new Uint8Array(1)), /not in the plugin source registry/);
+  await assert.rejects(client.updaterDownload("5f1680e2", "ops.json", 10), /Refused/);
+  await assert.rejects(client.updaterReadText("5f1680e2", "ops.json" as "logs/latest.log"), /Refused/);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(fetched, []);
+
+  // File tools: nothing in old-jars/plugins/ (or the old-jars folder itself) is created, changed, moved, deleted, or restored.
+  const archived = `old-jars/plugins/LuckPerms.jar.${STAMP}`;
+  for (const p of ["old-jars/plugins/notes.yml", "OLD-JARS/Plugins/x.txt", "old-jars%2Fplugins/x.txt", "old-jars/plugins./x.txt"]) {
+    await assert.rejects(client.writeFile("5f1680e2", p, "x"), /Refused/, p);
+  }
+  await assert.rejects(client.renameFile("5f1680e2", archived, "plugins/LuckPerms.jar"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "plugins/LuckPerms.jar", "old-jars/plugins/LuckPerms.jar"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "notes.txt", "old-jars/plugins/notes.txt"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "old-jars", "jars"), /Refused/);
+  await assert.rejects(client.renameFile("5f1680e2", "jars", "old-jars"), /Refused/);
+  await assert.rejects(client.deleteFiles("5f1680e2", [archived], false), /Refused/);
+  await assert.rejects(client.deleteFiles("5f1680e2", ["old-jars"], true), /Refused/);
+  await assert.rejects(client.restoreFiles("5f1680e2", [archived]), /Refused/);
+  await assert.rejects(client.createFolder("5f1680e2", "old-jars/plugins"), /Refused/);
+  await assert.rejects(client.pullFile("5f1680e2", "https://example.com/a.yml", "old-jars/plugins", "a.yml"), /Refused/);
+  await assert.rejects(client.uploadFile("5f1680e2", "a.yml", new Uint8Array(1), "old-jars/plugins"), /Refused/);
+  const archives = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false, allowJarsAndArchives: true });
+  await assert.rejects(archives.compressFiles("5f1680e2", ["old-jars/plugins/x"]), /Refused/);
+  await assert.rejects(archives.pullFile("5f1680e2", "https://example.com/a.jar", "old-jars/plugins", "a.jar"), /Refused/);
+  assert.equal(calls.length, 0);
+  // Other old-jars/ paths are unchanged: a text file outside old-jars/plugins/ still works.
+  await client.writeFile("5f1680e2", "old-jars/README.txt", "ok");
+});
+
+test("source downloads stay on the source's https hosts, redirects included, within the size cap", async () => {
+  const hosts = SOURCE_HOSTS.modrinth;
+  const { fetch, fetched } = sources({
+    "https://cdn.modrinth.com/a.jar": redirectTo("https://evil.example/a.jar"),
+    "https://cdn.modrinth.com/b.jar": redirectTo("https://release-assets.githubusercontent.com/b.jar"),
+    "https://cdn.modrinth.com/c.jar": redirectTo("http://cdn.modrinth.com/c.jar"),
+    "https://cdn.modrinth.com/d.jar": redirectTo("/data/d.jar"),
+    "https://cdn.modrinth.com/data/d.jar": bytesOf(Buffer.from("ok")),
+    "https://cdn.modrinth.com/big.jar": () => new Response(new Uint8Array(11)),
+    "https://cdn.modrinth.com/loop.jar": redirectTo("https://cdn.modrinth.com/loop.jar"),
+  });
+  await assert.rejects(fetchAllowed(fetch, "https://evil.example/a.jar", hosts, 10), /not an allowed host/);
+  await assert.rejects(fetchAllowed(fetch, "http://cdn.modrinth.com/a.jar", hosts, 10), /not https/);
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com:8443/a.jar", hosts, 10), /port/);
+  await assert.rejects(fetchAllowed(fetch, "https://user@cdn.modrinth.com/a.jar", hosts, 10), /credentials/);
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com/a.jar", hosts, 10), /evil\.example is not an allowed host/);
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com/b.jar", hosts, 10), /not an allowed host/, "another source's host");
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com/c.jar", hosts, 10), /not https/);
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com/big.jar", hosts, 10), /larger than/);
+  await assert.rejects(fetchAllowed(fetch, "https://cdn.modrinth.com/loop.jar", hosts, 10), /redirects/);
+  assert.equal(Buffer.from(await fetchAllowed(fetch, "https://cdn.modrinth.com/d.jar", hosts, 10)).toString(), "ok");
+  assert.ok(!fetched.some((u) => !u.startsWith("https://cdn.modrinth.com/")), "nothing off the allowlist was requested");
+});
+
+test("plugin_updates_check skips pre-release, young, incompatible, unhashed, off-host, and older builds and reports a major update", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const good = pluginJar("LuckPerms", "5.5.60");
+  const { fetch } = sources(lpRoutes([
+    lpVersion("6.0.0", good),
+    lpVersion("5.5.80", good, { type: "beta" }),
+    lpVersion("5.5.79", good, { date: "2026-12-04T11:00:00Z" }),
+    lpVersion("5.5.78", good, { games: ["26.2"] }),
+    lpVersion("5.5.77", good, { loaders: ["fabric"] }),
+    lpVersion("5.5.76", good, { hash: null }),
+    lpVersion("5.5.75", good, { url: "https://evil.example/LuckPerms-Bukkit-5.5.75.jar" }),
+    lpVersion("5.5.74-SNAPSHOT", good),
+    lpVersion("5.5.70", LP_NEW),
+    lpVersion("5.5.60", good),
+    lpVersion("5.5.5", good, { type: "beta" }),
+  ]));
+  const report = await updaterFor(fetch).check("5f1680e2");
+  assert.equal(report.minecraft_version, MC);
+  const lp = report.plugins.find((p) => p.jar === "LuckPerms.jar")!;
+  assert.equal(lp.installed_version, "5.5.10");
+  assert.deepEqual(lp.candidate, { version: "5.5.70", published: OLD, hash_type: "sha512", compatibility: `declared for Minecraft ${MC}`, file: "LuckPerms-Bukkit-5.5.70.jar" });
+  assert.equal(lp.major_update?.version, "6.0.0");
+  const skipped = lp.skipped!.join("\n");
+  for (const re of [/5\.5\.80: pre-release/, /5\.5\.79: published .* less than 72 hours/, /5\.5\.78: not declared for Minecraft 26\.3/, /5\.5\.77: not for Paper/, /5\.5\.76: no published sha512/, /5\.5\.75: Refused: evil\.example is not an allowed host/, /5\.5\.74-SNAPSHOT: pre-release/]) {
+    assert.match(skipped, re);
+  }
+  assert.doesNotMatch(skipped, /5\.5\.5:|5\.5\.60|5\.5\.70/, "older and accepted builds are not listed as skipped");
+  assert.match(report.plugins.find((p) => p.jar === "TAB.jar")!.error!, /not installed/);
+});
+
+test("the Minecraft version comes from the live server, and the updater refuses without it", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  const updater = updaterFor(fetch);
+  // Without a version line on the console, Paper's version_history.json is used.
+  consoleReplies.delete("version");
+  files.set("version_history.json", JSON.stringify({ currentVersion: `${MC}-12-main@abc (MC: ${MC})` }));
+  assert.equal(await updater.minecraftVersion("5f1680e2"), MC);
+  files.delete("version_history.json");
+  await assert.rejects(updater.check("5f1680e2"), /Minecraft version could not be determined/);
+  await assert.rejects(updater.update("5f1680e2", ["LuckPerms.jar"], false), /Minecraft version could not be determined/);
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  files.set("version_history.json", JSON.stringify({ currentVersion: "x (MC: 26.2)" }));
+  await assert.rejects(updater.check("5f1680e2"), /says Minecraft 26\.3 but version_history\.json says 26\.2/);
+  assert.equal(calls.filter((c) => c.path === "files/rename").length, 0);
+});
+
+test("plugin_update refuses a bad hash, missing hash, wrong name, missing dependency, major change, and an off-host redirect, changing nothing", async () => {
+  const unchanged = () => {
+    assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+    assert.ok(![...binFiles.keys()].some((p) => p.startsWith("old-jars")));
+    assert.equal(uploads.filter((u) => u.directory === "/plugins").length, uploadsBefore);
+  };
+  const uploadsBefore = uploads.filter((u) => u.directory === "/plugins").length;
+  const run = async (versions: unknown[], extra: Record<string, () => Response> = {}) => {
+    resetServer({ "LuckPerms.jar": LP_OLD });
+    const { fetch } = sources(lpRoutes(versions, extra));
+    const { results } = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+    unchanged();
+    assert.deepEqual(powers, []);
+    return results[0];
+  };
+  const url = "https://cdn.modrinth.com/data/Vebnzrzj/LuckPerms-Bukkit-5.5.70.jar";
+
+  assert.match((await run([lpVersion("5.5.70", LP_NEW, { hash: sha("sha512", LP_OLD) })])).reason!, /does not match its published sha512/);
+  const noHash = await run([lpVersion("5.5.70", LP_NEW, { hash: null })]);
+  assert.equal(noHash.status, "no update");
+  assert.match(noHash.skipped!.join(), /no published sha512/);
+  const wrongName = pluginJar("LuckPermz", "5.5.70");
+  assert.match((await run([lpVersion("5.5.70", wrongName)], { [url]: bytesOf(wrongName) })).reason!, /plugin name is "LuckPermz", not "LuckPerms"/);
+  const notZip = Buffer.from("not a jar");
+  assert.match((await run([lpVersion("5.5.70", notZip)], { [url]: bytesOf(notZip) })).reason!, /not a valid plugin jar: not a valid zip/);
+  const noYml = zipOf({ "x/Main.class": "code" });
+  assert.match((await run([lpVersion("5.5.70", noYml)], { [url]: bytesOf(noYml) })).reason!, /no plugin\.yml or paper-plugin\.yml/);
+  const needsVault = pluginJar("LuckPerms", "5.5.70", "depend: [Vault]\n");
+  assert.match((await run([lpVersion("5.5.70", needsVault)], { [url]: bytesOf(needsVault) })).reason!, /requires Vault, which is not installed/);
+  const paperNeedsVault = zipOf({ "paper-plugin.yml": "name: LuckPerms\nversion: 5.5.70\ndependencies:\n  server:\n    Vault:\n      required: true\n    Other:\n      required: false\n" });
+  assert.match((await run([lpVersion("5.5.70", paperNeedsVault)], { [url]: bytesOf(paperNeedsVault) })).reason!, /requires Vault/);
+  assert.match((await run([lpVersion("6.0.0", LP_NEW)])).reason!, /only a major version change \(5\.5\.10 to 6\.0\.0\).*owner/);
+  // The source says 5.5.70, but the jar inside says 6.0.0.
+  const sneaky = pluginJar("LuckPerms", "6.0.0");
+  assert.match((await run([lpVersion("5.5.70", sneaky)], { [url]: bytesOf(sneaky) })).reason!, /major version change; plugin_update never does those/);
+  const older = pluginJar("LuckPerms", "5.5.1");
+  assert.match((await run([lpVersion("5.5.70", older)], { [url]: bytesOf(older) })).reason!, /not newer than 5\.5\.10/);
+  assert.match((await run([lpVersion("5.5.70", LP_NEW)], { [url]: redirectTo("https://evil.example/lp.jar") })).reason!, /evil\.example is not an allowed host/);
+
+  // GitHub: an asset without a published digest is never a candidate.
+  resetServer({ "BungeeGuard.jar": pluginJar("BungeeGuard", "1.4-SNAPSHOT") });
+  const { fetch } = sources({
+    "https://api.github.com/repos/lucko/BungeeGuard/releases?per_page=20": jsonOf([
+      { tag_name: "v1.5.0", published_at: OLD, assets: [{ name: "BungeeGuard.jar", digest: null, browser_download_url: "https://github.com/lucko/BungeeGuard/releases/download/v1.5.0/BungeeGuard.jar" }] },
+      { tag_name: "v1.6.0", prerelease: true, published_at: OLD, assets: [] },
+    ]),
+  });
+  const gh = (await updaterFor(fetch).update("5f1680e2", ["BungeeGuard.jar"], false)).results[0];
+  assert.equal(gh.status, "no update");
+  assert.match(gh.skipped!.join("\n"), /v1\.5\.0: no published sha256 digest/);
+  assert.match(gh.skipped!.join("\n"), /v1\.6\.0: pre-release/);
+});
+
+test("plugin_update archives the old jar, uploads the new one under the same name, verifies it, and never overwrites an archive", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  const result = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false);
+  assert.deepEqual(result.results[0], {
+    jar: "LuckPerms.jar",
+    plugin: "LuckPerms",
+    source: "Modrinth project Vebnzrzj",
+    status: "staged",
+    old_version: "5.5.10",
+    new_version: "5.5.70",
+    hash_checked: "sha512 matched the published hash",
+    upload_verified: "the jar downloaded again from plugins/ has the new jar's sha256",
+    archive_path: `old-jars/plugins/LuckPerms.jar.${STAMP}`,
+    reason: undefined,
+    load_result: "staged: loads at the next restart",
+  });
+  assert.match(result.restart, /restart was false/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+  assert.deepEqual(binFiles.get(`old-jars/plugins/LuckPerms.jar.${STAMP}`), LP_OLD);
+  assert.deepEqual([...binFiles.keys()].filter((p) => p.startsWith("plugins/")), ["plugins/LuckPerms.jar"], "never two copies");
+  assert.ok(dirs.has("old-jars") && dirs.has("old-jars/plugins"));
+  assert.deepEqual(powers, []);
+
+  // An existing archive name is refused, not overwritten.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  binFiles.set(`old-jars/plugins/LuckPerms.jar.${STAMP}`, Buffer.from("earlier"));
+  dirs.add("old-jars").add("old-jars/plugins");
+  assert.match((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0].reason!, /already exists, and archives are never overwritten/);
+  assert.deepEqual(binFiles.get(`old-jars/plugins/LuckPerms.jar.${STAMP}`), Buffer.from("earlier"));
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+
+  // Symlink status fails closed for the jar and for each archive folder.
+  for (const path of ["plugins/LuckPerms.jar", "old-jars", "old-jars/plugins"]) {
+    for (const is_symlink of [undefined, true, "false"]) {
+      resetServer({ "LuckPerms.jar": LP_OLD });
+      dirs.add("old-jars").add("old-jars/plugins");
+      attrOverride.set(path, { is_symlink });
+      const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+      assert.equal(r.status, "refused", `${path} ${String(is_symlink)}`);
+      assert.match(r.reason!, /symlink status could not be confirmed/);
+      assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+    }
+  }
+});
+
+test("plugin_update moves the old jar back when the upload fails or does not verify", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  uploadMode = "fail";
+  const failed = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(failed.status, "failed");
+  assert.match(failed.reason!, /Uploading the new jar failed .*The old jar was moved back to plugins\/LuckPerms\.jar\./);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+  assert.ok(!binFiles.has(`old-jars/plugins/LuckPerms.jar.${STAMP}`));
+  assert.deepEqual(powers, []);
+
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  uploadMode = "corrupt";
+  const corrupt = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(corrupt.status, "failed");
+  assert.match(corrupt.reason!, /did not match the new jar's hash.*old jar was moved back.*new one to old-jars\/plugins\/LuckPerms\.jar\.failed\./);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+  const failedCopy = [...binFiles.keys()].find((p) => p.startsWith("old-jars/plugins/LuckPerms.jar.failed."));
+  assert.ok(failedCopy, "the bad upload is kept, not deleted");
+  assert.deepEqual(powers, []);
+});
+
+test("plugin_update restarts only with 0 players online", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  for (const [reply, expect] of [
+    ["[12:00:01 INFO]: There are 2 of a max of 20 players online: a, b", /2 player\(s\) online/],
+    ["[12:00:01 INFO]: something else", /could not confirm that no players are online/],
+  ] as const) {
+    resetServer({ "LuckPerms.jar": LP_OLD });
+    consoleReplies.set("list", [reply]);
+    const result = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+    assert.match(result.restart, expect);
+    assert.equal(result.results[0].status, "staged");
+    assert.equal(result.results[0].load_result, "staged: loads at the next restart");
+    assert.deepEqual(powers, []);
+    assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+  }
+});
+
+test("after a restart, a plugin that fails to enable is rolled back and the server restarts once more", async () => {
+  const VB_OLD = pluginJar("ViaBackwards", "5.12.0", "depend: [ViaVersion]\n");
+  const VB_NEW = pluginJar("ViaBackwards", "5.12.3", "depend: [ViaVersion]\n");
+  resetServer({ "LuckPerms.jar": LP_OLD, "ViaBackwards.jar": VB_OLD, "ViaVersion.jar": pluginJar("ViaVersion", "5.12.3") });
+  const vbUrl = "https://hangarcdn.papermc.io/plugins/ViaVersion/ViaBackwards/versions/5.12.3/PAPER/ViaBackwards-5.12.3.jar";
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], {
+    "https://hangar.papermc.io/api/v1/projects/ViaVersion/ViaBackwards/versions?limit=25&offset=0&platform=PAPER": jsonOf({
+      result: [
+        { name: "5.12.4-SNAPSHOT", createdAt: OLD, channel: { name: "Snapshot" }, downloads: {}, platformDependencies: { PAPER: [MC] } },
+        { name: "5.12.3", createdAt: OLD, channel: { name: "Release" }, downloads: { PAPER: { fileInfo: { name: "ViaBackwards-5.12.3.jar", sha256Hash: sha("sha256", VB_NEW) }, downloadUrl: vbUrl } }, platformDependencies: { PAPER: [MC] } },
+      ],
+    }),
+    [vbUrl]: bytesOf(VB_NEW),
+  }));
+  const boots = [
+    "[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70\n[12:01:01 ERROR]: Error occurred while enabling ViaBackwards v5.12.3 (Is it up to date?)\n[12:01:02 INFO]: Done (3.2s)! For help, type \"help\"\n",
+    "[12:02:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70\n[12:02:01 INFO]: [ViaBackwards] Enabling ViaBackwards v5.12.0\n[12:02:02 INFO]: Done (3.0s)! For help, type \"help\"\n",
+  ];
+  onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
+  const result = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar", "ViaBackwards.jar"], true);
+  const [lp, vb] = result.results;
+  assert.deepEqual(powers, ["restart", "restart"]);
+  assert.equal(lp.status, "enabled");
+  assert.equal(lp.load_result, "enabled v5.5.70, with no load or enable errors in logs/latest.log");
+  assert.equal(vb.status, "rolled back");
+  assert.equal(vb.hash_checked, "sha256 matched the published hash");
+  assert.match(vb.load_result!, /^failed: no "Enabling ViaBackwards v5\.12\.3" line.*\[12:01:01 ERROR\]: Error occurred while enabling ViaBackwards v5\.12\.3.*old version enabled again/);
+  assert.deepEqual(binFiles.get("plugins/ViaBackwards.jar"), VB_OLD);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+  const failedCopy = [...binFiles.keys()].find((p) => p.startsWith("old-jars/plugins/ViaBackwards.jar.failed."));
+  assert.deepEqual(binFiles.get(failedCopy!), VB_NEW);
+  assert.match(result.restart, /rolled back, and the server was restarted once more/);
+
+  // A missing enable line also counts as a failure; with players online after it, no second restart.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => {
+    files.set("logs/latest.log", "[12:03:00 INFO]: Done (3.0s)! For help, type \"help\"\n");
+    consoleReplies.set("list", ["[12:03:01 INFO]: There are 1 of a max of 20 players online: a"]);
+  };
+  const second = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+  assert.deepEqual(powers, ["restart"]);
+  assert.equal(second.results[0].status, "rolled back");
+  assert.match(second.results[0].load_result!, /no "Enabling LuckPerms v5\.5\.70" line.*loads at the next restart/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
 });

@@ -301,8 +301,24 @@ export function isProtectedPath(path: string): boolean {
   return segments.some((s) => s === "luckperms" || s === "datapacks" || s.replace(/[. ]+$/, "") === SNAPSHOT_DIR);
 }
 
-/** Throws when a file change targets a path that could grant ranks or op. */
+/** Where plugin_update archives replaced and failed plugin jars, so they can be put back. */
+export const PLUGIN_ARCHIVE_DIR = "old-jars/plugins";
+
+/**
+ * True for the old-jars folder itself and anything in old-jars/plugins/, which only plugin_update
+ * writes. No file tool creates, changes, moves, deletes, or restores anything there, so an archived
+ * jar is always where plugin_update left it.
+ */
+export function isPluginArchivePath(path: string): boolean {
+  const segments = normalizedSegments(path);
+  return segments[0] === "old-jars" && (segments.length === 1 || segments[1] === "plugins");
+}
+
+/** Throws when a file change targets a path that could grant ranks or op, or the plugin jar archive. */
 export function checkWritablePath(path: string): void {
+  if (isPluginArchivePath(path)) {
+    throw new Error(`Refused: ${path} is the old-jars folder or in ${PLUGIN_ARCHIVE_DIR}/, which only plugin_update writes.`);
+  }
   if (isProtectedPath(path)) {
     throw new Error(
       `Refused: ${path} controls ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms, or datapacks) or is a config snapshot, which this MCP server never changes.`,
@@ -392,7 +408,7 @@ export function checkFolderTarget(path: string): void {
 /** True when an archive created in this folder could be loaded as code: plugins/ or a protected folder. */
 export function isCodeFolder(path: string): boolean {
   const segments = normalizedSegments(path);
-  return segments[0] === "plugins" || isProtectedPath(path);
+  return segments[0] === "plugins" || isProtectedPath(path) || isPluginArchivePath(path);
 }
 
 /**

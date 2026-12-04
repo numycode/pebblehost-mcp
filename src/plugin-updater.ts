@@ -1,0 +1,731 @@
+// plugin_updates_check and plugin_update: updates the plugins in src/plugin-sources.ts from their
+// pinned sources. Everything runs inside this MCP server: it downloads, checks, archives, uploads,
+// verifies, restarts, and rolls back itself, and never deletes anything.
+import { createHash } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
+import { parse } from "yaml";
+import { PLUGIN_ARCHIVE_DIR, redactSecrets } from "./guard.js";
+import { cleanConsoleLine, isDirectory, readCapped, type FileAttributes, type PebbleHostClient } from "./pebblehost.js";
+import { PLUGIN_SOURCES, findPluginSource, type PluginSource, type PluginSourceEntry } from "./plugin-sources.js";
+
+/** Hosts each source type may be downloaded from, redirects included. https only, default port. */
+export const SOURCE_HOSTS: Record<PluginSource["type"], readonly string[]> = {
+  modrinth: ["api.modrinth.com", "cdn.modrinth.com"],
+  hangar: ["hangar.papermc.io", "hangarcdn.papermc.io"],
+  github: ["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"],
+};
+
+export const MAX_JAR_BYTES = 64 * 1024 * 1024;
+const MAX_API_BYTES = 16 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const USER_AGENT = "pebblehost-mcp/0.3.0 (github.com/numycode/pebblehost-mcp)";
+const LOG = "logs/latest.log";
+/** Loaders that run on a Paper server. */
+const PLATFORMS = ["paper", "bukkit", "spigot", "purpur"];
+/** A version name that marks a test build, whatever channel it was published in. */
+const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|rc)([^a-z]|$)/i;
+
+type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+
+function checkSourceUrl(raw: string, hosts: readonly string[]): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Refused: ${raw} is not a valid URL.`);
+  }
+  if (url.protocol !== "https:") throw new Error(`Refused: ${url.href} is not https.`);
+  if (url.username || url.password || url.port) throw new Error(`Refused: ${url.host} has credentials or a port.`);
+  if (!hosts.includes(url.hostname.toLowerCase())) {
+    throw new Error(`Refused: ${url.hostname} is not an allowed host for this source (${hosts.join(", ")}).`);
+  }
+  return url;
+}
+
+/** GETs a URL from the allowlist, following redirects only to hosts on the same allowlist. */
+export async function fetchAllowed(fetchImpl: Fetch, raw: string, hosts: readonly string[], maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+  let url = checkSourceUrl(raw, hosts);
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetchImpl(url.href, {
+      redirect: "manual",
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(2 * 60_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel();
+      if (!location) throw new Error(`${url.hostname} sent a redirect without a location.`);
+      url = checkSourceUrl(new URL(location, url).href, hosts);
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`GET ${url.hostname}${url.pathname} failed with HTTP ${res.status}.`);
+    }
+    return readCapped(res, maxBytes, `the download from ${url.hostname}`);
+  }
+  throw new Error(`Refused: more than ${MAX_REDIRECTS} redirects.`);
+}
+
+// Plugin jars
+
+export interface PluginDescriptor {
+  name: string;
+  version: string;
+  /** Hard dependencies: plugin.yml depend, or required server dependencies in paper-plugin.yml. */
+  depend: string[];
+  provides: string[];
+}
+
+interface ZipEntry {
+  flags: number;
+  method: number;
+  compressedSize: number;
+  size: number;
+  offset: number;
+}
+
+const DESCRIPTORS = ["paper-plugin.yml", "plugin.yml"];
+
+function zipEntries(buf: Buffer): Map<string, ZipEntry> {
+  const notZip = new Error("not a valid zip file");
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw notZip;
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdOffset === 0xffffffff) throw new Error("zip64 archives are not supported");
+  if (cdOffset + cdSize > eocd) throw notZip;
+  const entries = new Map<string, ZipEntry>();
+  let p = cdOffset;
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > eocd || buf.readUInt32LE(p) !== 0x02014b50) throw notZip;
+    const nameLength = buf.readUInt16LE(p + 28);
+    const name = buf.toString("utf8", p + 46, p + 46 + nameLength);
+    if (DESCRIPTORS.includes(name) && entries.has(name)) throw new Error(`it has ${name} twice`);
+    entries.set(name, {
+      flags: buf.readUInt16LE(p + 8),
+      method: buf.readUInt16LE(p + 10),
+      compressedSize: buf.readUInt32LE(p + 20),
+      size: buf.readUInt32LE(p + 24),
+      offset: buf.readUInt32LE(p + 42),
+    });
+    p += 46 + nameLength + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
+  }
+  return entries;
+}
+
+function readZipEntry(buf: Buffer, e: ZipEntry, name: string): Buffer {
+  if (e.flags & 1) throw new Error(`${name} is encrypted`);
+  const p = e.offset;
+  if (p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) throw new Error("not a valid zip file");
+  const start = p + 30 + buf.readUInt16LE(p + 26) + buf.readUInt16LE(p + 28);
+  const end = start + e.compressedSize;
+  if (end > buf.length || e.size > 1024 * 1024) throw new Error(`${name} is damaged or too large`);
+  const data = buf.subarray(start, end);
+  let out: Buffer;
+  if (e.method === 0) out = data;
+  else if (e.method === 8) out = inflateRawSync(data, { maxOutputLength: 1024 * 1024 });
+  else throw new Error(`${name} uses an unsupported compression method`);
+  if (out.length !== e.size) throw new Error(`${name} is damaged`);
+  return out;
+}
+
+const strings = (v: unknown): string[] => (typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+function parseDescriptor(text: string, file: string): PluginDescriptor {
+  let doc: unknown;
+  try {
+    // failsafe keeps every scalar a string, so a version like 1.10 is not read as the number 1.1.
+    doc = parse(text, { schema: "failsafe" });
+  } catch (err) {
+    throw new Error(`${file} is not valid YAML (${(err as Error).message.split("\n")[0]})`);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error(`${file} is not a YAML map`);
+  const d = doc as Record<string, unknown>;
+  if (typeof d.name !== "string" || !d.name) throw new Error(`${file} has no name`);
+  if (typeof d.version !== "string" || !d.version) throw new Error(`${file} has no version`);
+  let depend = strings(d.depend);
+  if (file === "paper-plugin.yml") {
+    const deps = (d.dependencies as Record<string, unknown> | undefined)?.server;
+    depend = [];
+    if (deps && typeof deps === "object" && !Array.isArray(deps)) {
+      for (const [name, opts] of Object.entries(deps)) {
+        if ((opts as Record<string, unknown> | undefined)?.required !== "false") depend.push(name);
+      }
+    }
+  }
+  return { name: d.name, version: d.version, depend, provides: strings(d.provides) };
+}
+
+/** Reads plugin.yml or paper-plugin.yml (which Paper prefers) from a jar's bytes. */
+export function readPluginDescriptor(bytes: Uint8Array): PluginDescriptor {
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const entries = zipEntries(buf);
+  const found = DESCRIPTORS.filter((n) => entries.has(n)).map((n) => parseDescriptor(readZipEntry(buf, entries.get(n)!, n).toString("utf8"), n));
+  if (!found.length) throw new Error("it has no plugin.yml or paper-plugin.yml");
+  if (found.length === 2 && found[0].name !== found[1].name) throw new Error("its plugin.yml and paper-plugin.yml have different names");
+  return found[0];
+}
+
+// Versions
+
+/** The leading numeric parts of a version: "v5.5.71-bukkit" gives [5, 5, 71]. */
+export function versionParts(version: string): number[] | undefined {
+  const m = /^v?(\d+(?:\.\d+)*)/i.exec(version.trim());
+  return m?.[1].split(".").map(Number);
+}
+
+export function compareVersions(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+// Sources
+
+interface Listed {
+  version: string;
+  published: string;
+  url?: string;
+  file?: string;
+  hash?: { type: "sha512" | "sha256"; value: string };
+  compatibility: string;
+  /** Why this build can't be a candidate; empty for a candidate. */
+  reasons: string[];
+}
+
+export interface Candidate {
+  version: string;
+  published: string;
+  url: string;
+  file: string;
+  hash: { type: "sha512" | "sha256"; value: string };
+  compatibility: string;
+}
+
+const describeSource = (s: PluginSource) =>
+  s.type === "modrinth" ? `Modrinth project ${s.projectId}` : s.type === "hangar" ? `Hangar ${s.owner}/${s.slug}` : `GitHub releases of ${s.owner}/${s.repo}`;
+
+export interface UpdaterOptions {
+  minAgeHours: number;
+  /** For tests; source downloads still go through the host allowlist. */
+  fetch?: Fetch;
+  now?: () => number;
+  restartTimeoutMs?: number;
+  pollMs?: number;
+  /** How long to collect the output of `version` and `list`. */
+  consoleWaitMs?: number;
+}
+
+interface Inspection {
+  installed?: PluginDescriptor;
+  installedParts?: number[];
+  candidate?: Candidate;
+  major?: Candidate;
+  skipped: string[];
+  error?: string;
+}
+
+export interface UpdateResult {
+  jar: string;
+  plugin: string;
+  source: string;
+  status: "staged" | "enabled" | "rolled back" | "no update" | "refused" | "failed";
+  old_version?: string;
+  new_version?: string;
+  hash_checked?: string;
+  upload_verified?: string;
+  archive_path?: string;
+  load_result?: string;
+  reason?: string;
+  skipped?: string[];
+}
+
+export class PluginUpdater {
+  private readonly fetch: Fetch;
+  private readonly now: () => number;
+  private readonly restartTimeoutMs: number;
+  private readonly pollMs: number;
+  private readonly consoleWaitMs: number | undefined;
+  private lastStampMs = 0;
+
+  constructor(
+    private readonly client: PebbleHostClient,
+    private readonly options: UpdaterOptions,
+  ) {
+    this.fetch = options.fetch ?? ((url, init) => fetch(url, init));
+    this.now = options.now ?? Date.now;
+    this.restartTimeoutMs = options.restartTimeoutMs ?? 5 * 60_000;
+    this.pollMs = options.pollMs ?? 5_000;
+    this.consoleWaitMs = options.consoleWaitMs;
+  }
+
+  /**
+   * The server's Minecraft version, from the live `version` command and Paper's
+   * version_history.json. Refuses when neither says, or when they disagree.
+   */
+  async minecraftVersion(server: string): Promise<string> {
+    const mc = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
+    const console = await this.client
+      .runConsoleCommand(server, "version", { waitMs: this.consoleWaitMs ?? 4000, maxLines: 50, logFallback: true })
+      .then(({ lines }) => {
+        const text = lines.join("\n");
+        return mc.exec(text)?.[1] ?? /Implementing API version (\d+\.\d+(?:\.\d+)?)-R\d/.exec(text)?.[1];
+      })
+      .catch(() => undefined);
+    const file = await this.client
+      .updaterReadText(server, "version_history.json")
+      .then((t) => mc.exec(String((JSON.parse(t) as { currentVersion?: unknown }).currentVersion))?.[1])
+      .catch(() => undefined);
+    if (console && file && console !== file) {
+      throw new Error(`Refused: the console says Minecraft ${console} but version_history.json says ${file}; restart the server and try again.`);
+    }
+    const version = console ?? file;
+    if (!version) {
+      throw new Error("Refused: the server's Minecraft version could not be determined from the version command or version_history.json. Start the server and try again.");
+    }
+    return version;
+  }
+
+  /** plugin_updates_check: the installed version and newest candidate of every registry plugin. */
+  async check(server: string) {
+    const mc = await this.minecraftVersion(server);
+    const pluginFiles = await this.client.updaterList(server, "plugins");
+    const plugins = [];
+    for (const entry of PLUGIN_SOURCES) {
+      const ins = await this.inspect(server, entry, mc, pluginFiles);
+      const show = (c?: Candidate) => c && { version: c.version, published: c.published, hash_type: c.hash.type, compatibility: c.compatibility, file: c.file };
+      plugins.push({
+        jar: entry.jar,
+        plugin: entry.name,
+        source: describeSource(entry.source),
+        installed_version: ins.installed?.version ?? null,
+        candidate: show(ins.candidate) ?? null,
+        ...(ins.major ? { major_update: { ...show(ins.major), note: "A major version change: plugin_update refuses it; the owner does those." } } : {}),
+        ...(ins.skipped.length ? { skipped: ins.skipped } : {}),
+        ...(ins.error ? { error: ins.error } : {}),
+      });
+    }
+    return {
+      minecraft_version: mc,
+      min_age_hours: this.options.minAgeHours,
+      plugins,
+      note: "Only plugins in src/plugin-sources.ts are checked; every other plugin is updated by hand.",
+    };
+  }
+
+  private async inspect(server: string, entry: PluginSourceEntry, mc: string, pluginFiles: FileAttributes[]): Promise<Inspection> {
+    const out: Inspection = { skipped: [] };
+    const file = pluginFiles.find((a) => a.name === entry.jar);
+    if (!file) return { ...out, error: `plugins/${entry.jar} is not installed.` };
+    if (isDirectory(file) || file.is_symlink !== false) {
+      return { ...out, error: `plugins/${entry.jar} is not a regular file, or its symlink status could not be confirmed.` };
+    }
+    try {
+      out.installed = readPluginDescriptor(await this.client.updaterDownload(server, `plugins/${entry.jar}`, MAX_JAR_BYTES));
+    } catch (err) {
+      return { ...out, error: `Reading the installed jar failed: ${(err as Error).message}.` };
+    }
+    if (out.installed.name !== entry.name) {
+      return { ...out, error: `The installed jar's plugin name is "${out.installed.name}", not "${entry.name}", so it is not treated as this plugin.` };
+    }
+    out.installedParts = versionParts(out.installed.version);
+    if (!out.installedParts) return { ...out, error: `The installed version "${out.installed.version}" has no numeric version to compare.` };
+
+    let listed: Listed[];
+    try {
+      listed = await this.listBuilds(entry, mc);
+    } catch (err) {
+      return { ...out, error: `Asking ${describeSource(entry.source)} failed: ${(err as Error).message}` };
+    }
+    const installed = out.installedParts;
+    const newer = listed.filter((b) => {
+      const parts = versionParts(b.version);
+      return parts && compareVersions(parts, installed) > 0;
+    });
+    const best = (builds: Listed[]) =>
+      builds.sort((a, b) => compareVersions(versionParts(b.version)!, versionParts(a.version)!))[0] as Candidate | undefined;
+    const accepted = newer.filter((b) => !b.reasons.length);
+    out.candidate = best(accepted.filter((b) => versionParts(b.version)![0] === installed[0]));
+    out.major = best(accepted.filter((b) => versionParts(b.version)![0] !== installed[0]));
+    const skipped = newer.filter((b) => b.reasons.length).map((b) => `${b.version}: ${b.reasons.join("; ")}`);
+    out.skipped = skipped.length > 10 ? [...skipped.slice(0, 10), `...and ${skipped.length - 10} more`] : skipped;
+    return out;
+  }
+
+  /** Every build the source lists, with the reasons each one can't be a candidate. */
+  private async listBuilds(entry: PluginSourceEntry, mc: string): Promise<Listed[]> {
+    const s = entry.source;
+    const hosts = SOURCE_HOSTS[s.type];
+    const json = async <T>(url: string) => JSON.parse(new TextDecoder().decode(await fetchAllowed(this.fetch, url, hosts, MAX_API_BYTES))) as T;
+    const minAgeMs = this.options.minAgeHours * 3_600_000;
+    const common = (b: Listed, prerelease: boolean) => {
+      if (prerelease || PRE_RELEASE.test(b.version)) b.reasons.unshift("pre-release");
+      const time = Date.parse(b.published);
+      if (!Number.isFinite(time)) b.reasons.push("no publish time");
+      else if (this.now() - time < minAgeMs) b.reasons.push(`published ${b.published}, less than ${this.options.minAgeHours} hours ago`);
+      if (!b.url) {
+        if (!b.reasons.length) b.reasons.push("no download");
+      }
+      else {
+        try {
+          checkSourceUrl(b.url, hosts);
+        } catch (err) {
+          b.reasons.push((err as Error).message);
+        }
+      }
+      return b;
+    };
+
+    if (s.type === "modrinth") {
+      type V = {
+        version_number: string;
+        version_type: string;
+        date_published: string;
+        loaders?: string[];
+        game_versions?: string[];
+        files?: Array<{ url: string; filename: string; primary?: boolean; hashes?: { sha512?: string } }>;
+      };
+      const versions = await json<V[]>(`https://api.modrinth.com/v2/project/${encodeURIComponent(s.projectId)}/version`);
+      return versions.map((v) => {
+        const files = v.files ?? [];
+        const f = s.file ? files.find((x) => s.file!.test(x.filename)) : files.find((x) => x.primary) ?? (files.length === 1 ? files[0] : undefined);
+        const sha = f?.hashes?.sha512?.toLowerCase();
+        const b: Listed = { version: v.version_number, published: v.date_published, url: f?.url, file: f?.filename, compatibility: `declared for Minecraft ${mc}`, reasons: [] };
+        if (!(v.loaders ?? []).some((l) => PLATFORMS.includes(l))) b.reasons.push("not for Paper, Bukkit, Spigot, or Purpur");
+        if (!(v.game_versions ?? []).includes(mc)) b.reasons.push(`not declared for Minecraft ${mc}`);
+        if (!f) b.reasons.push(s.file ? `no file matching ${s.file}` : "no primary file");
+        else if (!sha || !/^[0-9a-f]{128}$/.test(sha)) b.reasons.push("no published sha512");
+        else b.hash = { type: "sha512", value: sha };
+        return common(b, v.version_type !== "release");
+      });
+    }
+
+    if (s.type === "hangar") {
+      type V = {
+        name: string;
+        createdAt: string;
+        channel?: { name?: string };
+        downloads?: Record<string, { fileInfo?: { name?: string; sha256Hash?: string } | null; externalUrl?: string | null; downloadUrl?: string | null }>;
+        platformDependencies?: Record<string, string[]>;
+      };
+      const { result } = await json<{ result: V[] }>(
+        `https://hangar.papermc.io/api/v1/projects/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.slug)}/versions?limit=25&offset=0&platform=PAPER`,
+      );
+      return result.map((v) => {
+        const d = v.downloads?.PAPER;
+        const sha = d?.fileInfo?.sha256Hash?.toLowerCase();
+        const b: Listed = { version: v.name, published: v.createdAt, url: d?.downloadUrl ?? undefined, file: d?.fileInfo?.name, compatibility: `declared for Minecraft ${mc}`, reasons: [] };
+        if (!d) b.reasons.push("no Paper download");
+        if (!(v.platformDependencies?.PAPER ?? []).includes(mc)) b.reasons.push(`not declared for Minecraft ${mc}`);
+        if (d && !d.downloadUrl) b.reasons.push("external download without a published hash");
+        else if (d && (!sha || !/^[0-9a-f]{64}$/.test(sha))) b.reasons.push("no published sha256");
+        else if (sha) b.hash = { type: "sha256", value: sha };
+        return common(b, v.channel?.name !== "Release");
+      });
+    }
+
+    type R = { tag_name: string; draft?: boolean; prerelease?: boolean; published_at: string; assets?: Array<{ name: string; digest?: string | null; browser_download_url: string }> };
+    const releases = await json<R[]>(`https://api.github.com/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.repo)}/releases?per_page=20`);
+    return releases.map((r) => {
+      const a = (r.assets ?? []).find((x) => s.asset.test(x.name));
+      const digest = /^sha256:([0-9a-f]{64})$/i.exec(a?.digest ?? "")?.[1]?.toLowerCase();
+      const b: Listed = {
+        version: r.tag_name,
+        published: r.published_at,
+        url: a?.browser_download_url,
+        file: a?.name,
+        compatibility: "unverified: GitHub releases declare no Minecraft versions",
+        reasons: [],
+      };
+      if (r.draft) b.reasons.push("draft");
+      if (!a) b.reasons.push(`no asset matching ${s.asset}`);
+      else if (!digest) b.reasons.push("no published sha256 digest");
+      else b.hash = { type: "sha256", value: digest };
+      return common(b, r.prerelease === true);
+    });
+  }
+
+  /** plugin_update: see the tool description and README for every step. */
+  async update(server: string, jars: string[], restart: boolean) {
+    if (!jars.length) throw new Error("Name at least one jar.");
+    if (new Set(jars).size !== jars.length) throw new Error("Refused: a jar is named twice.");
+    const entries = jars.map((jar) => {
+      const entry = findPluginSource(jar);
+      if (!entry) throw new Error(`Refused: ${jar} is not in the plugin source registry (src/plugin-sources.ts); only registry plugins can be updated.`);
+      return entry;
+    });
+    return this.client.withPluginLock(server, () => this.updateLocked(server, entries, restart));
+  }
+
+  private async updateLocked(server: string, entries: PluginSourceEntry[], restart: boolean) {
+    const mc = await this.minecraftVersion(server);
+    const pluginFiles = await this.client.updaterList(server, "plugins");
+    const names = new Map<string, Set<string>>();
+    const results: UpdateResult[] = [];
+    for (const entry of entries) results.push(await this.stage(server, entry, mc, pluginFiles, names));
+
+    const staged = results.filter((r) => r.status === "staged");
+    let restartNote: string;
+    if (!staged.length) {
+      restartNote = "Nothing was staged, so the server was not restarted.";
+    } else if (!restart) {
+      restartNote = "Not restarted (restart was false): the new jars load at the next restart.";
+      for (const r of staged) r.load_result = "staged: loads at the next restart";
+    } else {
+      const players = await this.onlinePlayers(server);
+      if (players !== 0) {
+        restartNote = `Not restarted: ${players === undefined ? "could not confirm that no players are online" : `${players} player(s) online`}. The new jars load at the next restart.`;
+        for (const r of staged) r.load_result = "staged: loads at the next restart";
+      } else {
+        restartNote = await this.restartAndVerify(server, staged);
+      }
+    }
+    return { minecraft_version: mc, restart: restartNote, results };
+  }
+
+  private async stage(server: string, entry: PluginSourceEntry, mc: string, pluginFiles: FileAttributes[], names: Map<string, Set<string>>): Promise<UpdateResult> {
+    const base: UpdateResult = { jar: entry.jar, plugin: entry.name, source: describeSource(entry.source), status: "refused" };
+    const refuse = (reason: string): UpdateResult => ({ ...base, reason: `Refused: ${reason}` });
+    let ins: Inspection;
+    try {
+      ins = await this.inspect(server, entry, mc, pluginFiles);
+    } catch (err) {
+      return refuse((err as Error).message);
+    }
+    if (ins.error) return refuse(ins.error);
+    const installed = ins.installed!;
+    const installedParts = ins.installedParts!;
+    names.set(entry.jar, new Set([installed.name, ...installed.provides]));
+    base.old_version = installed.version;
+    const c = ins.candidate;
+    if (!c) {
+      if (ins.major) {
+        return refuse(`only a major version change (${installed.version} to ${ins.major.version}) is available; plugin_update never does those, the owner does.`);
+      }
+      return { ...base, status: "no update", ...(ins.skipped.length ? { skipped: ins.skipped } : {}) };
+    }
+
+    let bytes: Uint8Array<ArrayBuffer>;
+    let desc: PluginDescriptor;
+    try {
+      bytes = await fetchAllowed(this.fetch, c.url, SOURCE_HOSTS[entry.source.type], MAX_JAR_BYTES);
+      if (createHash(c.hash.type).update(bytes).digest("hex") !== c.hash.value) {
+        return refuse(`the download of ${c.version} does not match its published ${c.hash.type}.`);
+      }
+      desc = readPluginDescriptor(bytes);
+    } catch (err) {
+      return refuse(`the download of ${c.version} failed or is not a valid plugin jar: ${(err as Error).message}.`);
+    }
+    if (desc.name !== entry.name) return refuse(`the download's plugin name is "${desc.name}", not "${entry.name}".`);
+    const newParts = versionParts(desc.version);
+    if (!newParts) return refuse(`the download's version "${desc.version}" has no numeric version.`);
+    if (newParts[0] !== installedParts[0]) {
+      return refuse(`${installed.version} to ${desc.version} is a major version change; plugin_update never does those, the owner does.`);
+    }
+    if (compareVersions(newParts, installedParts) <= 0) return refuse(`the download's version ${desc.version} is not newer than ${installed.version}.`);
+    for (const dep of desc.depend) {
+      if (!(await this.isInstalled(server, dep, pluginFiles, names))) return refuse(`${desc.version} requires ${dep}, which is not installed.`);
+    }
+    const hashChecked = `${c.hash.type} matched the published hash`;
+
+    let archive: string;
+    try {
+      archive = await this.archivePath(server, entry.jar, false);
+    } catch (err) {
+      return refuse((err as Error).message);
+    }
+    try {
+      await this.client.updaterMove(server, `plugins/${entry.jar}`, archive);
+    } catch (err) {
+      return { ...base, status: "failed", reason: `Archiving the old jar to ${archive} failed (${(err as Error).message}); check that plugins/${entry.jar} is still in place.` };
+    }
+    const fail = async (reason: string): Promise<UpdateResult> => ({
+      ...base,
+      status: "failed",
+      new_version: desc.version,
+      hash_checked: hashChecked,
+      archive_path: archive,
+      reason: `${reason} ${await this.restoreOld(server, entry.jar, archive)}`,
+    });
+    try {
+      await this.client.updaterUploadJar(server, entry.jar, bytes);
+    } catch (err) {
+      return fail(`Uploading the new jar failed (${(err as Error).message}).`);
+    }
+    try {
+      const back = await this.client.updaterDownload(server, `plugins/${entry.jar}`, MAX_JAR_BYTES);
+      if (sha256(back) !== sha256(bytes)) return fail("The uploaded jar, downloaded again, did not match the new jar's hash.");
+    } catch (err) {
+      return fail(`Downloading the uploaded jar again to verify it failed (${(err as Error).message}).`);
+    }
+    names.set(entry.jar, new Set([desc.name, ...desc.provides]));
+    return {
+      ...base,
+      status: "staged",
+      new_version: desc.version,
+      hash_checked: hashChecked,
+      upload_verified: "the jar downloaded again from plugins/ has the new jar's sha256",
+      archive_path: archive,
+      reason: undefined,
+    };
+  }
+
+  /** True when a jar directly in plugins/ has this plugin name or provides it. */
+  private async isInstalled(server: string, dep: string, pluginFiles: FileAttributes[], names: Map<string, Set<string>>): Promise<boolean> {
+    const jars = pluginFiles.filter((a) => !isDirectory(a) && a.is_symlink === false && /\.jar$/i.test(a.name)).map((a) => a.name);
+    // Registry jars of that name first, so the usual case downloads at most one jar.
+    const hinted = PLUGIN_SOURCES.filter((e) => e.name === dep).map((e) => e.jar);
+    for (const jar of [...hinted.filter((j) => jars.includes(j)), ...jars.filter((j) => !hinted.includes(j))]) {
+      if (!names.has(jar)) {
+        const d = await this.client
+          .updaterDownload(server, `plugins/${jar}`, MAX_JAR_BYTES)
+          .then(readPluginDescriptor)
+          .catch(() => undefined);
+        names.set(jar, new Set(d ? [d.name, ...d.provides] : []));
+      }
+      if (names.get(jar)!.has(dep)) return true;
+    }
+    return false;
+  }
+
+  /** A UTC timestamp for archive names, never the same twice in this process. */
+  private stamp(): string {
+    this.lastStampMs = Math.max(this.now(), this.lastStampMs + 1);
+    return new Date(this.lastStampMs).toISOString().replace(/[:.]/g, "-");
+  }
+
+  /**
+   * Checks that plugins/JAR is a regular file, that old-jars/ and old-jars/plugins/ are real folders
+   * (creating them if missing), and that the archive name is free, failing closed on symlink status.
+   * Returns old-jars/plugins/JAR.TIMESTAMP, or JAR.failed.TIMESTAMP.
+   */
+  private async archivePath(server: string, jar: string, failed: boolean): Promise<string> {
+    const realDir = (list: FileAttributes[], name: string, where: string) => {
+      const dir = list.find((a) => a.name === name);
+      if (!dir) return undefined;
+      if (!isDirectory(dir) || dir.is_symlink !== false) {
+        throw new Error(`${where} is not a regular folder, or its symlink status could not be confirmed.`);
+      }
+      return dir;
+    };
+    const ensure = async (parent: string, name: string, path: "old-jars" | "old-jars/plugins") => {
+      if (realDir(await this.client.updaterList(server, parent), name, `${path}/`)) return;
+      await this.client.updaterCreateFolder(server, path);
+      if (!realDir(await this.client.updaterList(server, parent), name, `${path}/`)) throw new Error(`Creating ${path}/ failed.`);
+    };
+    const root = await this.client.updaterList(server, "/");
+    if (!realDir(root, "plugins", "plugins/")) throw new Error("plugins/ was not found.");
+    const file = (await this.client.updaterList(server, "plugins")).find((a) => a.name === jar);
+    if (!file || isDirectory(file) || file.is_symlink !== false) {
+      throw new Error(`plugins/${jar} is not a regular file, or its symlink status could not be confirmed.`);
+    }
+    await ensure("/", "old-jars", "old-jars");
+    await ensure("old-jars", "plugins", PLUGIN_ARCHIVE_DIR);
+    const name = `${jar}.${failed ? "failed." : ""}${this.stamp()}`;
+    if ((await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).some((a) => a.name === name)) {
+      throw new Error(`${PLUGIN_ARCHIVE_DIR}/${name} already exists, and archives are never overwritten.`);
+    }
+    return `${PLUGIN_ARCHIVE_DIR}/${name}`;
+  }
+
+  /** Moves whatever is now at plugins/JAR to a .failed archive, then the archived old jar back. */
+  private async restoreOld(server: string, jar: string, archive: string): Promise<string> {
+    let failedPath: string | undefined;
+    try {
+      if ((await this.client.updaterList(server, "plugins")).some((a) => a.name === jar)) {
+        failedPath = await this.archivePath(server, jar, true);
+        await this.client.updaterMove(server, `plugins/${jar}`, failedPath);
+      }
+      await this.client.updaterMove(server, archive, `plugins/${jar}`);
+      return `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.`;
+    } catch (err) {
+      return `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}${failedPath ? `, and the new one may be in ${failedPath}` : ""}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.`;
+    }
+  }
+
+  /** Players online from the `list` command, or undefined when it can't be read. */
+  private async onlinePlayers(server: string): Promise<number | undefined> {
+    try {
+      const { lines } = await this.client.runConsoleCommand(server, "list", { waitMs: this.consoleWaitMs ?? 2000, maxLines: 50 });
+      const m = /There are (\d+)(?: of a max of |\/)\d+ players online/i.exec(lines.join("\n"));
+      return m ? Number(m[1]) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Restarts and returns the log lines written since, once the server prints "Done (...)!". */
+  private async restartAndWait(server: string): Promise<string[] | undefined> {
+    const before = await this.client.updaterReadText(server, LOG).catch(() => "");
+    await this.client.setPower(server, "restart");
+    const deadline = Date.now() + this.restartTimeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, this.pollMs));
+      const log = await this.client.updaterReadText(server, LOG).catch(() => undefined);
+      if (log === undefined) continue;
+      // A rotated log starts over; one that wasn't rotated only gained lines at the end.
+      const fresh = before && log.startsWith(before) ? log.slice(before.length) : log === before ? "" : log;
+      const lines = fresh.split("\n").map(cleanConsoleLine);
+      if (lines.some((l) => /Done \([\d.,]+s\)!/.test(l))) return lines;
+    }
+    return undefined;
+  }
+
+  private loadResult(lines: string[], name: string, version: string, jar: string): { ok: boolean; text: string } {
+    const enabled = lines.some((l) => l.includes(`Enabling ${name} v${version}`));
+    const errors = lines
+      .filter((l) => (l.includes(jar) || l.includes(`[${name}]`) || l.includes(`${name} v`)) && /\b(ERROR|SEVERE)\b|Could not load|Error occurred while enabling/.test(l))
+      .slice(0, 5)
+      .map(redactSecrets);
+    if (enabled && !errors.length) return { ok: true, text: `enabled v${version}, with no load or enable errors in logs/latest.log` };
+    const missing = enabled ? [] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
+    return { ok: false, text: `failed: ${[...missing, ...errors].join(" | ")}` };
+  }
+
+  private async restartAndVerify(server: string, staged: UpdateResult[]): Promise<string> {
+    const lines = await this.restartAndWait(server);
+    const timeout = `${Math.round(this.restartTimeoutMs / 1000)} seconds`;
+    if (!lines) {
+      for (const r of staged) r.load_result = `unknown: the server did not print "Done" within ${timeout}; check read_console. Nothing was rolled back.`;
+      return `Restarted with 0 players online, but the server did not finish starting within ${timeout}.`;
+    }
+    const failed: UpdateResult[] = [];
+    for (const r of staged) {
+      const result = this.loadResult(lines, r.plugin, r.new_version!, r.jar);
+      r.load_result = result.text;
+      if (result.ok) r.status = "enabled";
+      else failed.push(r);
+    }
+    if (!failed.length) return "Restarted with 0 players online; every updated plugin enabled.";
+
+    for (const r of failed) {
+      const restored = await this.restoreOld(server, r.jar, r.archive_path!);
+      r.status = restored.startsWith("MOVING") ? "failed" : "rolled back";
+      r.reason = `Rolled back after the failed enable. ${restored}`;
+    }
+    const rolledBack = failed.filter((r) => r.status === "rolled back");
+    if (!rolledBack.length) return "Restarted with 0 players online; some plugins failed to enable and could not be rolled back.";
+    if ((await this.onlinePlayers(server)) !== 0) {
+      for (const r of rolledBack) r.load_result += " | The old jar is back and loads at the next restart (players are online now, or the count could not be read).";
+      return "Restarted with 0 players online; some plugins failed and were rolled back, but the server was not restarted again because players may be online.";
+    }
+    const again = await this.restartAndWait(server);
+    for (const r of rolledBack) {
+      const old = again ? this.loadResult(again, r.plugin, r.old_version!, r.jar) : undefined;
+      r.load_result += ` | After the rollback restart, the old version ${old ? (old.ok ? "enabled again" : old.text) : `was not confirmed: the server did not print "Done" within ${timeout}`}.`;
+    }
+    return "Restarted with 0 players online; some plugins failed to enable, were rolled back, and the server was restarted once more.";
+  }
+}
+
+const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");

@@ -65,6 +65,7 @@ Claude can never assign ranks or op:
 - To disable or re-enable a plugin, `move_file` can move a plain `NAME.jar` (letters, digits, and version parts like `-5.0.3`; no double extensions), keeping its name, between top-level `plugins/` and `plugins/disabled/` (created if missing) or `old-jars-1.17.1/`. Every other jar move is refused.
 - Inside `plugins/`, only config files (`.yml .yaml .json .properties .conf .toml`) can be written, moved in, or restored, and the `plugins` folder itself can't be replaced.
 - `upload_file_from_url` always needs a `filename`, so the download can't name itself.
+- The `old-jars` folder itself and everything in `old-jars/plugins/` are off limits to every file tool; only `plugin_update` writes there (see [Plugin updater](#plugin-updater)).
 - Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/` or a protected folder). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.
 - Still possible, so watch for it: `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
 
@@ -142,6 +143,45 @@ Snapshots hold the real secret values, so no file tool reads, downloads, edits, 
 AuthMe reads config changes only after a reload: run `authme reload` with `send_command` (allowed) after `config_set`.
 
 File paths are relative to the server root, such as `server.properties` or `plugins/LuckPerms/config.yml`. Binary files can't be read or written as text; jars and archives can be deleted but not created, moved, or renamed (see [Rank guard](#rank-guard)).
+
+### Plugin updater
+
+Only with `PEBBLEHOST_ENABLE_PLUGIN_UPDATER=true`; without it neither tool is registered. It updates only the plugins in the pinned source registry, [`src/plugin-sources.ts`](src/plugin-sources.ts). The registry is part of the code, never read from the server, so nothing with file-tool access can change where jars come from. Every other plugin is updated by hand.
+
+| Tool | What it does |
+| --- | --- |
+| `plugin_updates_check` | Read-only. For each registry plugin: the installed version, the newest candidate with its publish time and hash type, any major update the owner must do, and why newer builds were skipped. |
+| `plugin_update` | **Destructive.** Updates the named registry jars (`jars`), and restarts only when `restart` is true and 0 players are online. |
+
+**Registry.** Each entry names the installed jar file in `plugins/`, the `name` its `plugin.yml` (or `paper-plugin.yml`) must have, and exactly one source: a Modrinth project ID (optionally with a pattern for the file name, for projects that publish several builds per version), a Hangar `owner/slug` (Paper downloads only), or a GitHub `owner/repo` with a pattern for the release asset name. To add a plugin, add an entry in `src/plugin-sources.ts` pointing at the plugin's own official project, then rebuild and redeploy. Plugins only on SpigotMC, or without a clearly official Modrinth, Hangar, or GitHub releases source, stay manual.
+
+**Candidates.** A build is offered only when it is:
+
+- a release: not alpha, beta, snapshot, pre-release, or draft (by channel, and by names containing `alpha`, `beta`, `snapshot`, `pre`, or `rc`);
+- for Paper, Bukkit, Spigot, or Purpur (Modrinth loaders; Hangar's PAPER platform);
+- declared for the server's Minecraft version: Modrinth `game_versions`, or Hangar's PAPER platform dependencies. GitHub releases declare none, so their compatibility is reported as unverified;
+- at least `PEBBLEHOST_PLUGIN_MIN_AGE_HOURS` (default 72) hours old;
+- newer than the installed version, comparing the leading numeric parts (`v5.5.71-bukkit` is 5.5.71);
+- downloadable from an allowed host with a published hash.
+
+The Minecraft version comes from the live server at run time: the `version` command's `(MC: x.y.z)`, and Paper's `version_history.json`. If neither says, or they disagree, both tools refuse.
+
+**Each update**, per jar, stopping at the first failure:
+
+1. Refuse jars not in the registry, and any major version change (the first number differs, by the source or by the downloaded jar's `plugin.yml`); the owner does those.
+2. Download the candidate inside the MCP server: https only, only from the source's hosts (Modrinth: `api.modrinth.com`, `cdn.modrinth.com`; Hangar: `hangar.papermc.io`, `hangarcdn.papermc.io`; GitHub: `api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), following redirects only within that list, at most 64 MB.
+3. Check the published hash: Modrinth sha512, Hangar sha256, GitHub's asset `digest` (sha256). No published hash means no update.
+4. Check that it is a valid zip with `plugin.yml` or `paper-plugin.yml` whose `name` equals the registry's, whose version is newer and in the same major version, and whose hard dependencies (`depend`, or required server dependencies in `paper-plugin.yml`) are installed plugins.
+5. Move the old jar to `old-jars/plugins/<jar>.<UTC timestamp>`, such as `old-jars/plugins/LuckPerms.jar.2026-12-04T12-00-00-000Z`. The jar must be a regular file and `old-jars/` and `old-jars/plugins/` real folders (created if missing); symlink status fails closed, and an existing archive name is refused, never overwritten.
+6. Upload the new jar through the panel's signed upload URL into `plugins/` under the same file name as the old one, so there are never two copies, then download it again and check its sha256. If the upload or that check fails, whatever was uploaded moves to `old-jars/plugins/<jar>.failed.<timestamp>` and the old jar moves back.
+
+Updates on one server run one at a time. Nothing is ever deleted.
+
+**Restart and rollback.** With `restart: false`, or when `list` doesn't show exactly 0 players online, the new jars stay staged and load at the next restart; the result says so. Otherwise the server restarts and the updater waits for `Done (...)!` in `logs/latest.log`, then checks the log for each plugin's `Enabling <name> v<new version>` line and for load or enable errors. For each plugin that failed, the new jar moves to `old-jars/plugins/<jar>.failed.<timestamp>` and the archived old jar back to `plugins/`; the server then restarts once more only if 0 players are still online, and the old version's enable line is checked. If the server doesn't finish starting within 5 minutes, nothing is rolled back and the result says to check the console.
+
+Each result has the old and new version, source, hash checked, upload check, archive path, and load result.
+
+No file tool can write into `old-jars/plugins/`: writing, editing, moving into or out of, deleting, restoring, creating folders, uploading, downloading into, and compressing are all refused there, and the `old-jars` folder itself can't be moved or deleted. Archived jars can be moved back by the owner in the panel. The archive folder is never cleaned up automatically.
 
 ### Backups
 
@@ -222,6 +262,8 @@ The server reads its settings from environment variables only; nothing is stored
 | `PEBBLEHOST_ALLOW_ALL_SERVERS` | No | Set to `true` to let tools act on other servers on the account through their `server` argument. Off by default. |
 | `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES` | No | Set to `true` to allow uploading plugin jars (`NAME.jar` directly in `plugins/`) and to turn on `compress_files`. Off by default; see [Rank guard](#rank-guard). |
 | `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS` | No | Set to `true` to leave out `delete_files`, `restore_files`, `restore_backup`, `delete_backup`, and `kill_server`, so no client can call them. Off by default (all tools registered). |
+| `PEBBLEHOST_ENABLE_PLUGIN_UPDATER` | No | Set to `true` to register `plugin_updates_check` and `plugin_update` (see [Plugin updater](#plugin-updater)). Off by default. Independent of `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`, which it neither needs nor turns on. |
+| `PEBBLEHOST_PLUGIN_MIN_AGE_HOURS` | No | How many hours old a plugin release must be before the updater offers it. Default `72`. |
 | `PEBBLEHOST_PANEL_URL` | No | Panel base URL. Defaults to `https://panel.pebblehost.com`. |
 
 `.env.example` lists them. `.env` files are git-ignored, but this server does not load them itself; your MCP client passes the variables.

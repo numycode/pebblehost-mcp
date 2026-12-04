@@ -13,7 +13,9 @@ import {
   REDACTED,
   redactSecrets,
   restoreRedacted,
+  PLUGIN_ARCHIVE_DIR,
 } from "./guard.js";
+import { findPluginSource } from "./plugin-sources.js";
 import { maskedConfig, parseConfig, parseKey, planConfigChange, requireConfigPolicy, snapshotPath, verifyChange, type ConfigPolicy, type ConfigValue } from "./config-policy.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
@@ -36,6 +38,13 @@ export interface Config {
    * delete_backup, and kill_server. Off by default.
    */
   disableDestructiveTools?: boolean;
+  /**
+   * PEBBLEHOST_ENABLE_PLUGIN_UPDATER: register plugin_updates_check and plugin_update, which update
+   * the plugins in src/plugin-sources.ts from their pinned sources. Off by default.
+   */
+  enablePluginUpdater?: boolean;
+  /** PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: how old a plugin release must be before it is offered. Default 72. */
+  pluginMinAgeHours?: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -52,8 +61,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowAllServers: isTrue(env.PEBBLEHOST_ALLOW_ALL_SERVERS),
     allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
     disableDestructiveTools: isTrue(env.PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS),
+    enablePluginUpdater: isTrue(env.PEBBLEHOST_ENABLE_PLUGIN_UPDATER),
+    pluginMinAgeHours: minAgeHours(env.PEBBLEHOST_PLUGIN_MIN_AGE_HOURS),
   };
 }
+
+function minAgeHours(value?: string): number {
+  if (!value?.trim()) return DEFAULT_PLUGIN_MIN_AGE_HOURS;
+  const hours = Number(value.trim());
+  if (!Number.isFinite(hours) || hours < 0) {
+    throw new Error(`PEBBLEHOST_PLUGIN_MIN_AGE_HOURS must be a number of hours of 0 or more, not "${value}".`);
+  }
+  return hours;
+}
+
+export const DEFAULT_PLUGIN_MIN_AGE_HOURS = 72;
 
 const isTrue = (value?: string) => ["1", "true", "yes"].includes(value?.trim().toLowerCase() ?? "");
 
@@ -87,6 +109,41 @@ interface ConsoleOptions {
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
 
 const LATEST_LOG = "logs/latest.log";
+// A plain jar file name directly in plugins/.
+const PLUGIN_JAR_PATH = /^plugins\/[A-Za-z0-9][A-Za-z0-9_+() -]*(?:\.[A-Za-z0-9_+() -]+)*\.jar$/;
+// The part after NAME. in an archived jar: a UTC timestamp, optionally after "failed.".
+const ARCHIVE_SUFFIX = /^(?:failed\.)?\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
+
+/** Reads a response body into memory, refusing more than maxBytes. */
+export async function readCapped(res: Response, maxBytes: number, what: string): Promise<Uint8Array<ArrayBuffer>> {
+  const tooBig = () => new Error(`Refused: ${what} is larger than ${Math.round(maxBytes / 1024 / 1024)} MB.`);
+  if (Number(res.headers.get("content-length")) > maxBytes) {
+    await res.body?.cancel();
+    throw tooBig();
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (res.body) {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw tooBig();
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
 
 /** The command a console line echoes ("> list", or "... issued server command: /list"), lowercased, if any. */
 function echoedCommand(line: string): string | undefined {
@@ -137,6 +194,8 @@ export class PebbleHostClient {
   private readonly consoleQueues = new Map<string, Promise<void>>();
   /** Per server and config, the tail of the queue of config_set calls. */
   private readonly configQueues = new Map<string, Promise<void>>();
+  /** Per server, the tail of the queue of plugin_update calls. */
+  private readonly pluginQueues = new Map<string, Promise<void>>();
   /** The last snapshot time used, so two snapshots never get the same name. */
   private lastSnapshotMs = 0;
 
@@ -178,6 +237,75 @@ export class PebbleHostClient {
   /** Whether PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES is set. */
   get allowsJarsAndArchives(): boolean {
     return this.config.allowJarsAndArchives === true;
+  }
+
+  /** Whether PEBBLEHOST_ENABLE_PLUGIN_UPDATER is set. */
+  get pluginUpdaterEnabled(): boolean {
+    return this.config.enablePluginUpdater === true;
+  }
+
+  /** PEBBLEHOST_PLUGIN_MIN_AGE_HOURS, or the default of 72. */
+  get pluginMinAgeHours(): number {
+    return this.config.pluginMinAgeHours ?? DEFAULT_PLUGIN_MIN_AGE_HOURS;
+  }
+
+  /** Runs fn when no other plugin_update on this server is running; the lock is released however fn ends. */
+  async withPluginLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
+    return runQueued(this.pluginQueues, server.toLowerCase().slice(0, 8), fn);
+  }
+
+  // For the plugin updater only (src/plugin-updater.ts). These skip the file tools' guards on
+  // purpose and check their own narrower rules instead: they only list folders, read the log and
+  // Paper's version file, download plugin jars, move a registry jar between plugins/ and
+  // old-jars/plugins/, create those archive folders, and upload a registry jar under its own name.
+
+  /** Raw directory entries, with is_symlink as the panel sent it. */
+  updaterList(server: string, directory: string): Promise<FileAttributes[]> {
+    return this.listAttributes(server, directory);
+  }
+
+  /** The raw text of logs/latest.log or version_history.json; never returned to a client as is. */
+  async updaterReadText(server: string, path: "logs/latest.log" | "version_history.json"): Promise<string> {
+    if (path !== LATEST_LOG && path !== "version_history.json") throw new Error(`Refused: the updater can't read ${path}.`);
+    return this.readText(server, path);
+  }
+
+  /** Downloads a jar directly in plugins/ into memory through the panel's download link. */
+  async updaterDownload(server: string, path: string, maxBytes: number): Promise<Uint8Array> {
+    if (!PLUGIN_JAR_PATH.test(path)) throw new Error(`Refused: the updater only downloads jars directly in plugins/, not ${path}.`);
+    const res = await fetch(await this.fileDownloadUrl(server, path), {
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(5 * 60_000),
+    });
+    if (!res.ok) throw new Error(`Downloading ${path} failed: ${describeError(res.status, await res.text())}`);
+    return readCapped(res, maxBytes, path);
+  }
+
+  /**
+   * Moves a registry jar between plugins/NAME and old-jars/plugins/NAME.TIMESTAMP (or
+   * NAME.failed.TIMESTAMP). The caller checks the folders and that the destination is free.
+   */
+  async updaterMove(server: string, from: string, to: string): Promise<void> {
+    const archived = (p: string, jar: string) =>
+      p.startsWith(`${PLUGIN_ARCHIVE_DIR}/${jar}.`) && ARCHIVE_SUFFIX.test(p.slice(PLUGIN_ARCHIVE_DIR.length + jar.length + 2));
+    const jarOf = (p: string) => (p.startsWith("plugins/") ? p.slice(8) : "");
+    const jar = jarOf(from) || jarOf(to);
+    const ok = !!findPluginSource(jar) && ((from === `plugins/${jar}` && archived(to, jar)) || (to === `plugins/${jar}` && archived(from, jar)));
+    if (!ok) throw new Error(`Refused: the updater only moves a registry jar between plugins/ and ${PLUGIN_ARCHIVE_DIR}/, not ${from} to ${to}.`);
+    await this.request("PUT", this.filesPath(server, "rename"), { root: "/", files: [{ from, to }] });
+  }
+
+  /** Creates old-jars/ or old-jars/plugins/. */
+  async updaterCreateFolder(server: string, folder: "old-jars" | "old-jars/plugins"): Promise<void> {
+    const body = folder === "old-jars" ? { root: "/", name: "old-jars" } : folder === PLUGIN_ARCHIVE_DIR ? { root: "/old-jars", name: "plugins" } : undefined;
+    if (!body) throw new Error(`Refused: the updater can't create ${folder}.`);
+    await this.request("POST", this.filesPath(server, "create-folder"), body);
+  }
+
+  /** Uploads a registry jar into plugins/ under its registry file name. */
+  async updaterUploadJar(server: string, jar: string, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+    if (!findPluginSource(jar)) throw new Error(`Refused: ${jar} is not in the plugin source registry.`);
+    await this.signedUpload(server, jar, bytes, "plugins");
   }
 
   /** Whether PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS is set. */
@@ -487,6 +615,10 @@ export class PebbleHostClient {
   async uploadFile(server: string, name: string, bytes: Uint8Array<ArrayBuffer>, directory: string): Promise<void> {
     safePath(name);
     checkFileTarget(`${directory}/${name}`, { allowPluginJar: this.allowsJarsAndArchives });
+    await this.signedUpload(server, name, bytes, directory);
+  }
+
+  private async signedUpload(server: string, name: string, bytes: Uint8Array<ArrayBuffer>, directory: string): Promise<void> {
     const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "upload"));
     const url = new URL(attributes.url);
     url.searchParams.set("directory", `/${relative(directory)}`);
@@ -780,7 +912,7 @@ export interface ResourceAttributes {
   };
 }
 
-interface FileAttributes {
+export interface FileAttributes {
   name: string;
   modified?: string | null;
   size?: number | string | null;
@@ -796,7 +928,7 @@ function checkSymlinkConfirmed(a: FileAttributes): void {
   if (a.is_symlink !== false) throw new Error(`Refused: symlink status could not be confirmed for ${a.name}.`);
 }
 
-function isDirectory(a: FileAttributes): boolean {
+export function isDirectory(a: FileAttributes): boolean {
   return a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory";
 }
 
