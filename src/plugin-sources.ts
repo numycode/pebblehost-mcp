@@ -30,7 +30,8 @@ export const PLUGIN_SOURCES: readonly PluginSourceEntry[] = [
   { jar: "BungeeGuard.jar", name: "BungeeGuard", source: { type: "github", owner: "lucko", repo: "BungeeGuard", asset: /^BungeeGuard\.jar$/ } },
   { jar: "CoreProtect.jar", name: "CoreProtect", source: { type: "modrinth", projectId: "Lu3KuzdV" } },
   { jar: "EconomyShopGUI.jar", name: "EconomyShopGUI", source: { type: "modrinth", projectId: "khsXZqla" } },
-  { jar: "FastAsyncWorldEdit.jar", name: "FastAsyncWorldEdit", source: { type: "modrinth", projectId: "z4HZZnLr" } },
+  // FAWE publishes a Paper and a Bukkit (Spigot-mapped) build of the same version; only the Paper build is used.
+  { jar: "FastAsyncWorldEdit.jar", name: "FastAsyncWorldEdit", source: { type: "modrinth", projectId: "z4HZZnLr", file: /^FastAsyncWorldEdit-Paper-[0-9.]+\.jar$/ } },
   { jar: "GravesX.jar", name: "GravesX", source: { type: "modrinth", projectId: "vCFaodCy", file: /^GravesX-[0-9.]+\.jar$/ } },
   { jar: "grimac-bukkit-2.3.74.jar", name: "GrimAC", source: { type: "modrinth", projectId: "LJNGWSvH", file: /^grimac-bukkit-[0-9.]+\.jar$/ } },
   { jar: "GSit.jar", name: "GSit", source: { type: "modrinth", projectId: "GOHbQGyX" } },

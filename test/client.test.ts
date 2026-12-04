@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 import { loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
-import { fetchAllowed, PluginUpdater, SOURCE_HOSTS } from "../src/plugin-updater.js";
+import { fetchAllowed, PluginUpdater, SOURCE_HOSTS, versionFromLog, versionFromVersionCommand } from "../src/plugin-updater.js";
 import { createMcpServer } from "../src/server.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
@@ -1025,7 +1025,7 @@ test("the Minecraft version comes from the live server, and the updater refuses 
   await assert.rejects(updater.update("5f1680e2", ["LuckPerms.jar"], false), /Minecraft version could not be determined/);
   resetServer({ "LuckPerms.jar": LP_OLD });
   files.set("version_history.json", JSON.stringify({ currentVersion: "x (MC: 26.2)" }));
-  await assert.rejects(updater.check("5f1680e2"), /says Minecraft 26\.3 but version_history\.json says 26\.2/);
+  await assert.rejects(updater.check("5f1680e2"), /version is unclear \(the version command says 26\.3, version_history\.json says 26\.2\)/);
   assert.equal(calls.filter((c) => c.path === "files/rename").length, 0);
 });
 
@@ -1211,4 +1211,56 @@ test("after a restart, a plugin that fails to enable is rolled back and the serv
   assert.equal(second.results[0].status, "rolled back");
   assert.match(second.results[0].load_result!, /no "Enabling LuckPerms v5\.5\.70" line.*loads at the next restart/);
   assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+});
+
+// Exact lines from a live Paper 26.2 build 135 server, which has no version_history.json.
+const PAPER_262_VERSION = "[12:00:01 INFO]: This server is running Paper version 26.2-135-ver/26.2@e4d6dfd (2026-10-25T11:18:00Z) (Implementing API version 26.2.build.135-stable)";
+const PAPER_262_LOG = [
+  "[11:58:00] [ServerMain/INFO]: [bootstrap] Loading Paper 26.2-135-ver/26.2@e4d6dfd (2026-10-25T11:18:00Z) for Minecraft 26.2",
+  "[11:58:02] [Server thread/INFO]: Starting minecraft server version 26.2",
+  "[11:58:09] [Server thread/INFO]: Done (7.1s)! For help, type \"help\"",
+  "",
+].join("\n");
+
+test("the Minecraft version is read from Paper 26.x's version line and latest.log, without version_history.json", async () => {
+  // The parsers: 26.x's API version form, the older forms, and only the server's own lines.
+  assert.equal(versionFromVersionCommand([PAPER_262_VERSION]), "26.2");
+  assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: This server is running Paper version 1.21.4-232-ver/1.21.4@abc (MC: 1.21.4) (Implementing API version 1.21.4-R0.1-SNAPSHOT)"]), "1.21.4");
+  assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: This server is running Paper version git-Paper-1 (Implementing API version 1.20.4-R0.1-SNAPSHOT)"]), "1.20.4");
+  assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: [SomePlugin] Hooked into server (MC: 1.8.8)", "[12:00:01 INFO]: Checking version, please wait..."]), undefined);
+  assert.equal(versionFromLog(PAPER_262_LOG), "26.2");
+  assert.equal(versionFromLog("[12:00:00 INFO]: Starting minecraft server version 1.21.4\n"), "1.21.4");
+  assert.equal(versionFromLog("[12:00:00] [Server thread/INFO]: [Evil] Starting minecraft server version 1.8.8\n[12:00:01] [Server thread/INFO]: [Evil] running (MC: 1.8.8)\n"), undefined, "plugin lines don't count");
+  assert.equal(versionFromLog("[12:00:00] [Server thread/INFO]: Starting minecraft server version 26.2\n[13:00:00] [Server thread/INFO]: Starting minecraft server version 26.3\n"), undefined);
+
+  const mvJar = pluginJar("Multiverse-Core", "5.8.0");
+  const { fetch } = sources({ "https://api.modrinth.com/v2/project/3wmN97b8/version": jsonOf([]) });
+  const updater = updaterFor(fetch);
+
+  // Console and log agree, no version_history.json: both tools work, and the check shows the version from plugin.yml, not the file name.
+  resetServer({ "multiverse-core-5.8.1.jar": mvJar });
+  consoleReplies.set("version", [PAPER_262_VERSION]);
+  files.set("logs/latest.log", PAPER_262_LOG);
+  assert.ok(!files.has("version_history.json"));
+  const report = await updater.check("5f1680e2");
+  assert.equal(report.minecraft_version, "26.2");
+  const mv = report.plugins.find((p) => p.jar === "multiverse-core-5.8.1.jar")!;
+  assert.equal(mv.installed_version, "5.8.0");
+  assert.equal((await updater.update("5f1680e2", ["multiverse-core-5.8.1.jar"], false)).minecraft_version, "26.2");
+
+  // The log alone is enough (the console printed nothing it recognizes); so is the console alone.
+  consoleReplies.set("version", ["[12:00:01 INFO]: Checking version, please wait..."]);
+  assert.equal(await updater.minecraftVersion("5f1680e2"), "26.2");
+  consoleReplies.set("version", [PAPER_262_VERSION]);
+  files.set("logs/latest.log", "[12:00:00] [Server thread/INFO]: Done (5.0s)!\n");
+  assert.equal(await updater.minecraftVersion("5f1680e2"), "26.2");
+
+  // Disagreeing sources refuse, and so does nothing at all.
+  files.set("logs/latest.log", PAPER_262_LOG.replace("server version 26.2", "server version 26.1.2"));
+  await assert.rejects(updater.check("5f1680e2"), /unclear \(the version command says 26\.2, logs\/latest\.log says 26\.1\.2\)/);
+  consoleReplies.set("version", ["[12:00:01 INFO]: [SomePlugin] Hooked into server (MC: 26.2)"]);
+  files.set("logs/latest.log", "[12:00:00] [Server thread/INFO]: [SomePlugin] ready (MC: 26.2)\n");
+  await assert.rejects(updater.check("5f1680e2"), /could not be determined/);
+  await assert.rejects(updater.update("5f1680e2", ["multiverse-core-5.8.1.jar"], false), /could not be determined/);
+  assert.equal(calls.filter((c) => c.path === "files/rename").length, 0);
 });

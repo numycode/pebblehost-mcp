@@ -27,6 +27,39 @@ const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|rc)([^a-z]|$)/i;
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
+const MC_TAG = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
+
+/**
+ * The Minecraft version from Paper's `version` command output. Only the "This server is running"
+ * line counts, so a plugin's log line can't supply it: "(MC: 1.21.4)" on older Paper,
+ * "Implementing API version 1.21.4-R0.1-SNAPSHOT", or 26.x's "Implementing API version 26.2.build.135-stable".
+ */
+export function versionFromVersionCommand(lines: string[]): string | undefined {
+  for (const line of lines) {
+    if (!/This server is running \S+ version /.test(line)) continue;
+    const v =
+      MC_TAG.exec(line)?.[1] ??
+      /Implementing API version (\d+\.\d+(?:\.\d+)?)-R\d/.exec(line)?.[1] ??
+      /Implementing API version (\d+\.\d+(?:\.\d+)?)\.build\./.exec(line)?.[1];
+    if (v) return v;
+  }
+  return undefined;
+}
+
+/**
+ * The version in the server's own "Starting minecraft server version X" startup line of the current
+ * logs/latest.log. The message must follow the logger prefix directly (a plugin's lines carry a
+ * "[Plugin]" tag there) and end the line; a log with two different such lines gives nothing.
+ */
+export function versionFromLog(log: string): string | undefined {
+  const versions = new Set<string>();
+  for (const raw of log.split("\n")) {
+    const m = /^(?:\[[^\]]*\]\s*)+:?\s*Starting minecraft server version (\d+\.\d+(?:\.\d+)?)\s*$/.exec(cleanConsoleLine(raw));
+    if (m) versions.add(m[1]);
+  }
+  return versions.size === 1 ? [...versions][0] : undefined;
+}
+
 function checkSourceUrl(raw: string, hosts: readonly string[]): URL {
   let url: URL;
   try {
@@ -270,30 +303,38 @@ export class PluginUpdater {
   }
 
   /**
-   * The server's Minecraft version, from the live `version` command and Paper's
-   * version_history.json. Refuses when neither says, or when they disagree.
+   * The server's Minecraft version, from up to three sources: the live `version` command's
+   * "This server is running ..." line, Paper's version_history.json (older Paper only), and the
+   * server's own "Starting minecraft server version X" line in logs/latest.log. Refuses when none
+   * says, or when any two disagree.
    */
   async minecraftVersion(server: string): Promise<string> {
-    const mc = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
-    const console = await this.client
+    const found: Array<[string, string]> = [];
+    const consoleVersion = await this.client
       .runConsoleCommand(server, "version", { waitMs: this.consoleWaitMs ?? 4000, maxLines: 50, logFallback: true })
-      .then(({ lines }) => {
-        const text = lines.join("\n");
-        return mc.exec(text)?.[1] ?? /Implementing API version (\d+\.\d+(?:\.\d+)?)-R\d/.exec(text)?.[1];
-      })
+      .then(({ lines }) => versionFromVersionCommand(lines))
       .catch(() => undefined);
-    const file = await this.client
+    if (consoleVersion) found.push(["the version command", consoleVersion]);
+    const fileVersion = await this.client
       .updaterReadText(server, "version_history.json")
-      .then((t) => mc.exec(String((JSON.parse(t) as { currentVersion?: unknown }).currentVersion))?.[1])
+      .then((t) => MC_TAG.exec(String((JSON.parse(t) as { currentVersion?: unknown }).currentVersion))?.[1])
       .catch(() => undefined);
-    if (console && file && console !== file) {
-      throw new Error(`Refused: the console says Minecraft ${console} but version_history.json says ${file}; restart the server and try again.`);
+    if (fileVersion) found.push(["version_history.json", fileVersion]);
+    const logVersion = await this.client
+      .updaterReadText(server, LOG)
+      .then(versionFromLog)
+      .catch(() => undefined);
+    if (logVersion) found.push(["logs/latest.log", logVersion]);
+
+    if (new Set(found.map(([, v]) => v)).size > 1) {
+      throw new Error(`Refused: the server's Minecraft version is unclear (${found.map(([where, v]) => `${where} says ${v}`).join(", ")}); restart the server and try again.`);
     }
-    const version = console ?? file;
-    if (!version) {
-      throw new Error("Refused: the server's Minecraft version could not be determined from the version command or version_history.json. Start the server and try again.");
+    if (!found.length) {
+      throw new Error(
+        "Refused: the server's Minecraft version could not be determined from the version command, version_history.json, or logs/latest.log. Start the server and try again.",
+      );
     }
-    return version;
+    return found[0][1];
   }
 
   /** plugin_updates_check: the installed version and newest candidate of every registry plugin. */

@@ -164,7 +164,7 @@ Only with `PEBBLEHOST_ENABLE_PLUGIN_UPDATER=true`; without it neither tool is re
 - newer than the installed version, comparing the leading numeric parts (`v5.5.71-bukkit` is 5.5.71);
 - downloadable from an allowed host with a published hash.
 
-The Minecraft version comes from the live server at run time: the `version` command's `(MC: x.y.z)`, and Paper's `version_history.json`. If neither says, or they disagree, both tools refuse.
+The Minecraft version comes from the live server at run time, from up to three sources: the `version` command's `This server is running ...` line (`(MC: x.y.z)` or `Implementing API version x.y.z-R0.1-SNAPSHOT` on older Paper, `Implementing API version 26.2.build.135-stable` on Paper 26.x), Paper's `version_history.json` (older Paper only), and the server's own `Starting minecraft server version x.y.z` line in the current `logs/latest.log`. Plugin log lines are never used. If no source gives a version, or two disagree, both tools refuse.
 
 **Each update**, per jar, stopping at the first failure:
 
