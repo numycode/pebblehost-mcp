@@ -15,6 +15,12 @@ export interface ConfigPolicy {
   notWritable: string[];
   /** Key paths that are masked by config_get and never writable, whatever the name rule says. */
   secrets: string[];
+  /**
+   * Exact key paths (case-sensitive, not their children) that the name rule would mask but that hold
+   * settings, not secrets. One counts only while its current value is a boolean or whole number;
+   * any other value is treated as secret. secrets and notWritable always win.
+   */
+  nameRuleExemptions: string[];
 }
 
 export const CONFIG_POLICIES: readonly ConfigPolicy[] = [
@@ -32,6 +38,14 @@ export const CONFIG_POLICIES: readonly ConfigPolicy[] = [
       "Email.mailPassword",
       "Email.mailAddress",
       "Hooks.proxySharedSecret",
+    ],
+    nameRuleExemptions: [
+      "settings.restrictions.kickOnWrongPassword",
+      "settings.restrictions.displayOtherAccounts",
+      "settings.registration.dialog.showForgotPasswordButton",
+      "settings.security.minPasswordLength",
+      "settings.security.passwordMaxLength",
+      "Security.recoveryCode.passwordChangeTimeout",
     ],
   },
 ];
@@ -84,9 +98,21 @@ const under = (segments: string[], path: string) => {
   return s === path || s.startsWith(`${path}.`);
 };
 
-/** True when any segment's name looks secret, or the path is (or is under) an explicit secret path. */
-export function isSecretConfigPath(policy: ConfigPolicy, segments: string[]): boolean {
-  return segments.some(isConfigSecretKey) || policy.secrets.some((s) => underFold(segments, s));
+/**
+ * True when the path is (or is under) an explicit secret path, or any segment's name looks secret,
+ * unless the path is exactly one of the policy's nameRuleExemptions and value, its current node in
+ * the file, is a boolean or whole-number scalar.
+ */
+export function isSecretConfigPath(policy: ConfigPolicy, segments: string[], value?: unknown): boolean {
+  if (policy.secrets.some((s) => underFold(segments, s))) return true;
+  if (!segments.some(isConfigSecretKey)) return false;
+  return !(policy.nameRuleExemptions.includes(segments.join(".")) && isBooleanOrInteger(value));
+}
+
+function isBooleanOrInteger(node: unknown): boolean {
+  if (!isScalar(node) || node.anchor || node.tag) return false;
+  if (typeof node.value === "boolean") return true;
+  return typeof node.value === "number" && Number.isSafeInteger(node.value) && INTEGER_SOURCE.test(String(node.source ?? ""));
 }
 
 /**
@@ -141,7 +167,7 @@ function maskSecrets(policy: ConfigPolicy, node: unknown, at: string[]): void {
   if (isMap(node)) {
     for (const pair of (node as YAMLMap<Scalar<string>, unknown>).items) {
       const path = [...at, pair.key.value];
-      if (isSecretConfigPath(policy, path)) pair.value = new Scalar(REDACTED);
+      if (isSecretConfigPath(policy, path, pair.value)) pair.value = new Scalar(REDACTED);
       else maskSecrets(policy, pair.value, path);
     }
   } else if (isSeq(node)) {
@@ -248,14 +274,16 @@ export interface PlannedChange {
  */
 export function planConfigChange(policy: ConfigPolicy, raw: string, key: string, value: unknown): PlannedChange {
   const segments = parseKey(key);
-  if (isSecretConfigPath(policy, segments)) throw new Error(`Refused: ${key} may hold a secret, so config_set never changes it; ask the owner to change it in the panel.`);
+  const doc = parseConfig(raw, policy.path);
+  const pair = findPair(doc, segments);
+  if (isSecretConfigPath(policy, segments, pair?.value)) {
+    throw new Error(`Refused: ${key} may hold a secret, so config_set never changes it; ask the owner to change it in the panel.`);
+  }
   if (!policy.writable.some((p) => under(segments, p)) || policy.notWritable.some((p) => underFold(segments, p))) {
     throw new Error(
       `Refused: ${key} is not writable in ${policy.path}. Writable: ${policy.writable.join(", ")} (except ${policy.notWritable.join(", ")}).`,
     );
   }
-  const doc = parseConfig(raw, policy.path);
-  const pair = findPair(doc, segments);
   if (!pair) throw new Error(`Refused: ${key} does not exist in ${policy.path}; config_set only changes existing keys.`);
   const node = pair.value as Node;
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";

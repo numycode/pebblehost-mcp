@@ -240,6 +240,88 @@ test("config_set refuses secrets, passwordHash, keys outside the allowlist, new 
   await mcp.close();
 });
 
+test("the six name-rule exemptions are shown and writable only while they hold a boolean or whole number", async () => {
+  const policy = CONFIG_POLICIES[0];
+  const exempt: Array<[string, unknown, unknown, string]> = [
+    ["settings.restrictions.kickOnWrongPassword", true, false, "        kickOnWrongPassword: true\n"],
+    ["settings.restrictions.displayOtherAccounts", true, false, "        displayOtherAccounts: true\n"],
+    ["settings.registration.dialog.showForgotPasswordButton", true, false, "            showForgotPasswordButton: true\n"],
+    ["settings.security.minPasswordLength", 5, 8, "        minPasswordLength: 5\n"],
+    ["settings.security.passwordMaxLength", 30, 64, "        passwordMaxLength: 30\n"],
+    ["Security.recoveryCode.passwordChangeTimeout", 2, 10, "        passwordChangeTimeout: 2\n"],
+  ];
+  assert.deepEqual([...policy.nameRuleExemptions].sort(), exempt.map(([k]) => k).sort(), "exactly these six");
+  for (const k of policy.nameRuleExemptions) {
+    assert.ok(!policy.secrets.includes(k) && !policy.notWritable.includes(k), k);
+    assert.ok(isConfigSecretKey(k.split(".").at(-1)!), `${k} needs the exemption`);
+  }
+  const mcp = await connect();
+  for (const [key, old, next, line] of exempt) {
+    files.set(AUTHME, FIXTURE);
+    assert.equal(FIXTURE.split(line).length, 2, line);
+    const shown = out(await mcp.callTool({ name: "config_get", arguments: { path: AUTHME, key } }));
+    assert.match(shown, new RegExp(`\\n${String(old)}\\n$`), `${key} shown: ${shown}`);
+    const whole = out(await mcp.callTool({ name: "config_get", arguments: { path: AUTHME } }));
+    assert.ok(whole.includes(`${key.split(".").at(-1)}: ${old}\n`), `${key} unmasked in the whole file`);
+
+    // A type change is refused.
+    const wrong = typeof old === "boolean" ? JSON.stringify("yes") : "true";
+    const bad = await mcp.callTool({ name: "config_set", arguments: { path: AUTHME, key, value: wrong } });
+    assert.equal(bad.isError, true, `${key}=${wrong}`);
+    assert.doesNotMatch(out(bad), /secret/, key);
+    if (typeof old === "number") {
+      const half = await mcp.callTool({ name: "config_set", arguments: { path: AUTHME, key, value: "2.5" } });
+      assert.match(out(half), /whole number/, key);
+    }
+    assert.equal(files.get(AUTHME), FIXTURE);
+
+    const set = await mcp.callTool({ name: "config_set", arguments: { path: AUTHME, key, value: JSON.stringify(next) } });
+    assert.equal(set.isError, undefined, `${key}: ${out(set)}`);
+    assert.equal(files.get(AUTHME), FIXTURE.replace(line, line.replace(String(old), String(next))), key);
+    assert.deepEqual(JSON.parse(out(set)).old_value, old);
+
+    // With a string, a list, null, or a float in the file, the same path is secret again.
+    for (const other of ["'hunter2-old'", "[a, b]", "", "5.0"]) {
+      const content = FIXTURE.replace(line, line.replace(` ${String(old)}\n`, other ? ` ${other}\n` : "\n"));
+      assert.notEqual(content, FIXTURE);
+      files.set(AUTHME, content);
+      const got = out(await mcp.callTool({ name: "config_get", arguments: { path: AUTHME, key } }));
+      assert.match(got, /\[redacted\]/, `${key} with ${other}`);
+      assert.ok(!got.includes("hunter2-old"));
+      const refused = await mcp.callTool({ name: "config_set", arguments: { path: AUTHME, key, value: JSON.stringify(next) } });
+      assert.match(out(refused), /may hold a secret/, `${key} with ${other}`);
+      assert.equal(files.get(AUTHME), content);
+    }
+  }
+
+  // Children of an exempt path, other password-named settings, and explicit secrets stay blocked.
+  files.set(AUTHME, FIXTURE);
+  const stillRefused: Array<[string, string]> = [
+    ["settings.restrictions.allowedPasswordCharacters", JSON.stringify("[a-z]*")],
+    ["settings.security.unsafePasswords", JSON.stringify(["x"])],
+    ["settings.security.passwordHash", JSON.stringify("BCRYPT")],
+    ["settings.security.minPasswordLength.x", "1"],
+    ["SETTINGS.security.minPasswordLength", "8"],
+    ["Protection.geoIpDatabase.licenseKey", JSON.stringify("x")],
+    ["Protection.geoIpDatabase.clientId", JSON.stringify("x")],
+    ["DataSource.mySQLPassword", JSON.stringify("x")],
+    ["Email.mailPassword", JSON.stringify("x")],
+    ["Hooks.proxySharedSecret", JSON.stringify("x")],
+  ];
+  for (const [key, value] of stillRefused) {
+    const r = await mcp.callTool({ name: "config_set", arguments: { path: AUTHME, key, value } });
+    assert.equal(r.isError, true, key);
+  }
+  const whole = out(await mcp.callTool({ name: "config_get", arguments: { path: AUTHME } }));
+  for (const k of ["allowedPasswordCharacters", "unsafePasswords", "passwordHash", "licenseKey", "clientId", "mySQLPassword", "mailPassword", "proxySharedSecret"]) {
+    assert.match(whole, new RegExp(`\\n *${k}: "\\[redacted\\]"\\n`), k);
+  }
+  for (const secret of FAKE_SECRETS) assert.ok(!whole.includes(secret), secret);
+  assert.equal(files.get(AUTHME), FIXTURE);
+  assert.equal(writes().filter((w) => w.file === AUTHME).length, 6, "only the six allowed writes");
+  await mcp.close();
+});
+
 test("both config tools refuse files with aliases, anchors, duplicate keys, tags, or several documents", async () => {
   const variants: Array<[string, string]> = [
     ["anchor and alias", FIXTURE.replace("        maxRegPerIp: 1\n", "        maxRegPerIp: &n 1\n        maxLoginPerIp: *n\n")],
