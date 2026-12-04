@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { PebbleHostClient } from "./pebblehost.js";
 import { registerBackupTools } from "./tools/backups.js";
+import { registerConfigTools } from "./tools/config.js";
 import { registerFileTools } from "./tools/files.js";
 import { registerLuckPermsTools } from "./tools/luckperms.js";
 import { registerScheduleTools } from "./tools/schedules.js";
@@ -23,6 +24,7 @@ export function createMcpServer(client: PebbleHostClient, { localFiles = true, v
   const context = { server: new McpServer({ name: "pebblehost", version: VERSION }), client };
   registerServerTools(context);
   registerFileTools(context, { localFiles });
+  registerConfigTools(context);
   registerBackupTools(context);
   registerSettingsTools(context);
   registerScheduleTools(context);

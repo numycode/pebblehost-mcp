@@ -132,7 +132,8 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     },
   );
 
-  server.registerTool(
+  // Left out with PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS.
+  if (!client.destructiveToolsDisabled) server.registerTool(
     "delete_files",
     {
       title: "Delete files or folders",
@@ -151,7 +152,8 @@ export function registerFileTools({ server, client }: ToolContext, { localFiles 
     },
   );
 
-  server.registerTool(
+  // Left out with PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS.
+  if (!client.destructiveToolsDisabled) server.registerTool(
     "restore_files",
     {
       title: "Restore deleted files",

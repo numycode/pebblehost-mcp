@@ -14,6 +14,7 @@ import {
   redactSecrets,
   restoreRedacted,
 } from "./guard.js";
+import { maskedConfig, parseConfig, parseKey, planConfigChange, requireConfigPolicy, snapshotPath, verifyChange, type ConfigPolicy, type ConfigValue } from "./config-policy.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
 const USER_AGENT = "pebblehost-mcp/0.3.0";
@@ -30,6 +31,11 @@ export interface Config {
    * compress_files. Off by default, since a plugin jar runs arbitrary code (such as granting ranks).
    */
   allowJarsAndArchives?: boolean;
+  /**
+   * PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS: leave out delete_files, restore_files, restore_backup,
+   * delete_backup, and kill_server. Off by default.
+   */
+  disableDestructiveTools?: boolean;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -45,6 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     serverId: env.PEBBLEHOST_SERVER_ID?.trim() || undefined,
     allowAllServers: isTrue(env.PEBBLEHOST_ALLOW_ALL_SERVERS),
     allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
+    disableDestructiveTools: isTrue(env.PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS),
   };
 }
 
@@ -106,9 +113,32 @@ export function cleanConsoleLine(line: string): string {
   return line.replace(ANSI, "").replace(/\r/g, "");
 }
 
+/**
+ * Runs fn when no earlier operation queued under key has finished, in order; the queue moves on
+ * however fn ends.
+ */
+async function runQueued<T>(queues: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = queues.get(key) ?? Promise.resolve();
+  const run = previous.then(fn);
+  const done = run.then(
+    () => {},
+    () => {},
+  );
+  queues.set(key, done);
+  try {
+    return await run;
+  } finally {
+    if (queues.get(key) === done) queues.delete(key);
+  }
+}
+
 export class PebbleHostClient {
   /** Per server, the tail of the queue of console operations; see withConsoleLock. */
   private readonly consoleQueues = new Map<string, Promise<void>>();
+  /** Per server and config, the tail of the queue of config_set calls. */
+  private readonly configQueues = new Map<string, Promise<void>>();
+  /** The last snapshot time used, so two snapshots never get the same name. */
+  private lastSnapshotMs = 0;
 
   constructor(private readonly config: Config) {}
 
@@ -118,19 +148,7 @@ export class PebbleHostClient {
    */
   async withConsoleLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
     // The 8-character identifier prefixes the UUID, so both name the same queue.
-    const key = server.toLowerCase().slice(0, 8);
-    const previous = this.consoleQueues.get(key) ?? Promise.resolve();
-    const run = previous.then(fn);
-    const done = run.then(
-      () => {},
-      () => {},
-    );
-    this.consoleQueues.set(key, done);
-    try {
-      return await run;
-    } finally {
-      if (this.consoleQueues.get(key) === done) this.consoleQueues.delete(key);
-    }
+    return runQueued(this.consoleQueues, server.toLowerCase().slice(0, 8), fn);
   }
 
   /**
@@ -160,6 +178,11 @@ export class PebbleHostClient {
   /** Whether PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES is set. */
   get allowsJarsAndArchives(): boolean {
     return this.config.allowJarsAndArchives === true;
+  }
+
+  /** Whether PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS is set. */
+  get destructiveToolsDisabled(): boolean {
+    return this.config.disableDestructiveTools === true;
   }
 
   /**
@@ -291,6 +314,71 @@ export class PebbleHostClient {
     }
     await this.writeText(server, path, restoreRedacted(content.split(oldText).join(newText), raw));
     return count;
+  }
+
+  /**
+   * A config from config-policy.ts as YAML (the whole file or the subtree at key) with every secret
+   * value masked. The raw content is parsed here and never returned.
+   */
+  async configGet(server: string, path: string, key?: string): Promise<{ path: string; yaml: string }> {
+    const policy = requireConfigPolicy(path);
+    if (key !== undefined) parseKey(key);
+    return { path: policy.path, yaml: maskedConfig(policy, await this.readText(server, policy.path), key) };
+  }
+
+  /**
+   * Changes one existing value in a config from config-policy.ts (see planConfigChange for the
+   * rules). Saves the raw original to a snapshot and reads it back first, re-reads the config right
+   * before writing and refuses if it changed, and reads the result back to verify it. Calls on the
+   * same server and config run one at a time within this process. Another process or a panel edit
+   * landing between the re-read and the write is still overwritten.
+   */
+  async configSet(
+    server: string,
+    path: string,
+    key: string,
+    value: unknown,
+  ): Promise<{ path: string; key: string; old_value: ConfigValue; new_value: ConfigValue; snapshot: string }> {
+    const policy = requireConfigPolicy(path);
+    checkWritablePath(policy.path);
+    return runQueued(this.configQueues, `${server.toLowerCase().slice(0, 8)}/${policy.path}`, () => this.configSetLocked(server, policy, key, value));
+  }
+
+  private async configSetLocked(server: string, policy: ConfigPolicy, key: string, value: unknown) {
+    const raw = await this.readText(server, policy.path);
+    const plan = planConfigChange(policy, raw, key, value);
+
+    this.lastSnapshotMs = Math.max(Date.now(), this.lastSnapshotMs + 1);
+    const snapshot = snapshotPath(policy, new Date(this.lastSnapshotMs));
+    try {
+      await this.writeText(server, snapshot, raw);
+      if ((await this.readText(server, snapshot)) !== raw) throw new Error("its content did not match");
+    } catch (err) {
+      throw new Error(`Refused: saving the snapshot ${snapshot} failed (${(err as Error).message}), so ${policy.path} was not changed.`);
+    }
+
+    if ((await this.readText(server, policy.path)) !== raw) {
+      throw new Error(`Refused: ${policy.path} changed while config_set was working, so it was not written. Call config_set again.`);
+    }
+    try {
+      await this.writeText(server, policy.path, plan.newText);
+    } catch (err) {
+      throw new Error(
+        `Writing ${policy.path} failed (${(err as Error).message}), so it may or may not have been changed. The original is in ${snapshot}; ask the owner to check the file.`,
+      );
+    }
+
+    const written = await this.readText(server, policy.path).catch(() => undefined);
+    try {
+      if (written === undefined) throw new Error();
+      parseConfig(written, policy.path);
+      verifyChange(policy, raw, written, parseKey(key), plan.newValue);
+    } catch {
+      throw new Error(
+        `${policy.path} was written but reading it back did not show the expected result. The original is in ${snapshot}; ask the owner to check the file.`,
+      );
+    }
+    return { path: policy.path, key, old_value: plan.oldValue, new_value: plan.newValue, snapshot };
   }
 
   async createFolder(server: string, path: string): Promise<void> {

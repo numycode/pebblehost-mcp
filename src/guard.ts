@@ -280,9 +280,17 @@ export function parseLuckPermsCommand(rest: string): string {
 }
 
 /**
+ * Where config_set saves the raw original of a config before changing it. Snapshots hold the real
+ * secret values, so the folder is both protected and secret: no file tool reads, downloads,
+ * changes, moves, deletes, or restores anything in it.
+ */
+export const SNAPSHOT_DIR = "mcp-config-snapshots";
+
+/**
  * True when changing this path could grant ranks or op: ops.json, permissions.yml, and bukkit.yml
  * (which names the permissions file) at the root; anything in a LuckPerms folder (its config and
- * storage); and anything in a datapacks folder (a load function can run op on startup).
+ * storage); and anything in a datapacks folder (a load function can run op on startup). Also
+ * anything in the config snapshot folder (SNAPSHOT_DIR), which only config_set writes.
  */
 export function isProtectedPath(path: string): boolean {
   const segments = path
@@ -290,14 +298,14 @@ export function isProtectedPath(path: string): boolean {
     .split("/")
     .filter((s) => s && s !== ".");
   if (segments.length === 1 && ["ops.json", "permissions.yml", "bukkit.yml"].includes(segments[0])) return true;
-  return segments.some((s) => s === "luckperms" || s === "datapacks");
+  return segments.some((s) => s === "luckperms" || s === "datapacks" || s.replace(/[. ]+$/, "") === SNAPSHOT_DIR);
 }
 
 /** Throws when a file change targets a path that could grant ranks or op. */
 export function checkWritablePath(path: string): void {
   if (isProtectedPath(path)) {
     throw new Error(
-      `Refused: ${path} controls ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms, or datapacks), which this MCP server never changes.`,
+      `Refused: ${path} controls ranks or op (ops.json, permissions.yml, bukkit.yml, LuckPerms, or datapacks) or is a config snapshot, which this MCP server never changes.`,
     );
   }
 }
@@ -317,7 +325,7 @@ const CONFIG_EXTENSIONS = [".yml", ".yaml", ".json", ".properties", ".conf", ".t
  * Splits a path into lowercase segments, percent-decoded (repeatedly, so %252E is caught), without
  * empty and "." segments, and with trailing dots and spaces trimmed from each.
  */
-function normalizedSegments(path: string): string[] {
+export function normalizedSegments(path: string): string[] {
   let decoded = path;
   for (let i = 0; i < 3; i++) {
     try {
@@ -390,14 +398,15 @@ export function isCodeFolder(path: string): boolean {
 /**
  * True when a file may hold secrets, so no tool reads, downloads, or changes it (list_files still
  * shows its name): any path with "secret" in a folder or file name, databases (.db, .sqlite, .h2*),
- * the LuckPerms and AuthMe configs, and everything in plugins/BungeeGuard.
+ * the LuckPerms and AuthMe configs, everything in plugins/BungeeGuard, and config snapshots
+ * (SNAPSHOT_DIR). config_get and config_set reach the configs in config-policy.ts by their own rules.
  */
 export function isSecretPath(path: string): boolean {
   const segments = normalizedSegments(path);
   const exts = extensions(segments.at(-1) ?? "");
   const joined = segments.join("/");
   return (
-    segments.some((s) => s.includes("secret")) ||
+    segments.some((s) => s.includes("secret") || s === SNAPSHOT_DIR) ||
     exts.some((e) => e === "db" || e.startsWith("sqlite") || e.startsWith("h2")) ||
     joined === "plugins/luckperms/config.yml" ||
     joined === "plugins/authme/config.yml" ||
@@ -408,7 +417,7 @@ export function isSecretPath(path: string): boolean {
 export function checkSecretPath(path: string): void {
   if (isSecretPath(path)) {
     throw new Error(
-      `Refused: ${path} may hold secrets (secret files, databases, LuckPerms, AuthMe, or BungeeGuard config), so this MCP server never reads or changes it.`,
+      `Refused: ${path} may hold secrets (secret files, databases, LuckPerms, AuthMe, or BungeeGuard config, or config snapshots), so this MCP server never reads or changes it.`,
     );
   }
 }
@@ -421,6 +430,13 @@ const SECRET_LINE = new RegExp(`^(.*?[\\w.-]*(?:${SECRET_WORDS})[\\w.-]*["']?\\s
 
 /** True when a setting's name suggests a secret value. */
 export const isSecretKey = (key: string) => SECRET_KEY.test(key);
+
+// Broader, for config_get and config_set: also licence keys, client IDs, user names, accounts, mail
+// addresses, and any name ending in "key" (such as AuthMe's licenseKey). Over-matching only hides more.
+const CONFIG_SECRET_KEY = new RegExp(`${SECRET_WORDS}|licen[cs]e|client[-_]?id|user[-_]?name|account|key$|mail[-_]?address`, "i");
+
+/** True when one key name (not a dotted path) in a structured config may hold a secret. */
+export const isConfigSecretKey = (key: string) => CONFIG_SECRET_KEY.test(key);
 
 /** Replaces the value of every key=value or key: value line whose key looks secret, keeping the key. */
 export function redactSecrets(text: string): string {
