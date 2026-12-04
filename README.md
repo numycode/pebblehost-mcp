@@ -354,3 +354,5 @@ The older PebbleHost knowledge base article about a Multicraft-based "Game Panel
 ```sh
 npm test   # builds, then runs the tests against a fake panel and console websocket, the HTTP transport's OAuth flow, the rank guard, and the VPS tools with a stand-in ssh
 ```
+
+[![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
