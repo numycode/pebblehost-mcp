@@ -272,7 +272,7 @@ export interface UpdateResult {
   jar: string;
   plugin: string;
   source: string;
-  status: "staged" | "enabled" | "rolled back" | "no update" | "refused" | "failed";
+  status: "staged" | "enabled" | "unconfirmed" | "rolled back" | "no update" | "refused" | "failed";
   old_version?: string;
   new_version?: string;
   hash_checked?: string;
@@ -281,6 +281,8 @@ export interface UpdateResult {
   load_result?: string;
   reason?: string;
   skipped?: string[];
+  /** The jar may be out of place in plugins/; no automatic restart happens until the owner checks. */
+  needs_owner?: boolean;
 }
 
 export class PluginUpdater {
@@ -303,8 +305,9 @@ export class PluginUpdater {
   }
 
   /**
-   * The server's Minecraft version, from up to three sources: the live `version` command's
-   * "This server is running ..." line, Paper's version_history.json (older Paper only), and the
+   * The server's Minecraft version, from these sources: the live `version` command's
+   * "This server is running ..." line, Paper's version_history.json (in the root on older Paper,
+   * in .paper/ on newer), and the
    * server's own "Starting minecraft server version X" line in logs/latest.log. Refuses when none
    * says, or when any two disagree.
    */
@@ -315,11 +318,13 @@ export class PluginUpdater {
       .then(({ lines }) => versionFromVersionCommand(lines))
       .catch(() => undefined);
     if (consoleVersion) found.push(["the version command", consoleVersion]);
-    const fileVersion = await this.client
-      .updaterReadText(server, "version_history.json")
-      .then((t) => MC_TAG.exec(String((JSON.parse(t) as { currentVersion?: unknown }).currentVersion))?.[1])
-      .catch(() => undefined);
-    if (fileVersion) found.push(["version_history.json", fileVersion]);
+    for (const file of ["version_history.json", ".paper/version_history.json"] as const) {
+      const fileVersion = await this.client
+        .updaterReadText(server, file)
+        .then((t) => MC_TAG.exec(String((JSON.parse(t) as { currentVersion?: unknown }).currentVersion))?.[1])
+        .catch(() => undefined);
+      if (fileVersion) found.push([file, fileVersion]);
+    }
     const logVersion = await this.client
       .updaterReadText(server, LOG)
       .then(versionFromLog)
@@ -331,7 +336,7 @@ export class PluginUpdater {
     }
     if (!found.length) {
       throw new Error(
-        "Refused: the server's Minecraft version could not be determined from the version command, version_history.json, or logs/latest.log. Start the server and try again.",
+        "Refused: the server's Minecraft version could not be determined from the version command, version_history.json, .paper/version_history.json, or logs/latest.log. Start the server and try again.",
       );
     }
     return found[0][1];
@@ -439,12 +444,14 @@ export class PluginUpdater {
       const versions = await json<V[]>(`https://api.modrinth.com/v2/project/${encodeURIComponent(s.projectId)}/version`);
       return versions.map((v) => {
         const files = v.files ?? [];
-        const f = s.file ? files.find((x) => s.file!.test(x.filename)) : files.find((x) => x.primary) ?? (files.length === 1 ? files[0] : undefined);
+        // Always the primary file (or the only one); a pattern only checks it, never picks another file.
+        const f = files.find((x) => x.primary) ?? (files.length === 1 ? files[0] : undefined);
         const sha = f?.hashes?.sha512?.toLowerCase();
         const b: Listed = { version: v.version_number, published: v.date_published, url: f?.url, file: f?.filename, compatibility: `declared for Minecraft ${mc}`, reasons: [] };
         if (!(v.loaders ?? []).some((l) => PLATFORMS.includes(l))) b.reasons.push("not for Paper, Bukkit, Spigot, or Purpur");
         if (!(v.game_versions ?? []).includes(mc)) b.reasons.push(`not declared for Minecraft ${mc}`);
-        if (!f) b.reasons.push(s.file ? `no file matching ${s.file}` : "no primary file");
+        if (!f) b.reasons.push("no primary file");
+        else if (s.file && !s.file.test(f.filename)) b.reasons.push(`primary file ${f.filename} does not match ${s.file}`);
         else if (!sha || !/^[0-9a-f]{128}$/.test(sha)) b.reasons.push("no published sha512");
         else b.hash = { type: "sha512", value: sha };
         return common(b, v.version_type !== "release");
@@ -522,13 +529,18 @@ export class PluginUpdater {
     } else if (!restart) {
       restartNote = "Not restarted (restart was false): the new jars load at the next restart.";
       for (const r of staged) r.load_result = "staged: loads at the next restart";
+    } else if (results.some((r) => r.needs_owner)) {
+      // A jar may be missing from plugins/; restarting now could start the server without it.
+      const jars = results.filter((r) => r.needs_owner).map((r) => r.jar).join(", ");
+      restartNote = `Not restarted: ${jars} may not be in plugins/ (see reason). Ask the owner to check before the next restart; the staged jars load then.`;
+      for (const r of staged) r.load_result = "staged: loads at the next restart";
     } else {
-      const players = await this.onlinePlayers(server);
-      if (players !== 0) {
-        restartNote = `Not restarted: ${players === undefined ? "could not confirm that no players are online" : `${players} player(s) online`}. The new jars load at the next restart.`;
+      const gate = await this.restartGate(server);
+      if ("refused" in gate) {
+        restartNote = `Not restarted: ${gate.refused}. The new jars load at the next restart.`;
         for (const r of staged) r.load_result = "staged: loads at the next restart";
       } else {
-        restartNote = await this.restartAndVerify(server, staged);
+        restartNote = await this.restartAndVerify(server, staged, gate.baseline);
       }
     }
     return { minecraft_version: mc, restart: restartNote, results };
@@ -568,6 +580,9 @@ export class PluginUpdater {
       return refuse(`the download of ${c.version} failed or is not a valid plugin jar: ${(err as Error).message}.`);
     }
     if (desc.name !== entry.name) return refuse(`the download's plugin name is "${desc.name}", not "${entry.name}".`);
+    // Another plugin may depend on a name the old jar provides, so the new jar must keep all of them.
+    const dropped = installed.provides.filter((p) => !desc.provides.includes(p));
+    if (dropped.length) return refuse(`${desc.version} no longer provides ${dropped.join(", ")}, which other plugins may depend on; the owner updates this one.`);
     const newParts = versionParts(desc.version);
     if (!newParts) return refuse(`the download's version "${desc.version}" has no numeric version.`);
     if (newParts[0] !== installedParts[0]) {
@@ -588,16 +603,21 @@ export class PluginUpdater {
     try {
       await this.client.updaterMove(server, `plugins/${entry.jar}`, archive);
     } catch (err) {
-      return { ...base, status: "failed", reason: `Archiving the old jar to ${archive} failed (${(err as Error).message}); check that plugins/${entry.jar} is still in place.` };
+      const where = await this.reconcileArchiveMove(server, entry.jar, archive, (err as Error).message);
+      return { ...base, status: "failed", reason: where.text, ...(where.ok ? {} : { archive_path: archive, needs_owner: true }) };
     }
-    const fail = async (reason: string): Promise<UpdateResult> => ({
-      ...base,
-      status: "failed",
-      new_version: desc.version,
-      hash_checked: hashChecked,
-      archive_path: archive,
-      reason: `${reason} ${await this.restoreOld(server, entry.jar, archive)}`,
-    });
+    const fail = async (reason: string): Promise<UpdateResult> => {
+      const restored = await this.restoreOld(server, entry.jar, archive);
+      return {
+        ...base,
+        status: "failed",
+        new_version: desc.version,
+        hash_checked: hashChecked,
+        archive_path: archive,
+        reason: `${reason} ${restored.text}`,
+        ...(restored.ok ? {} : { needs_owner: true }),
+      };
+    };
     try {
       await this.client.updaterUploadJar(server, entry.jar, bytes);
     } catch (err) {
@@ -679,8 +699,11 @@ export class PluginUpdater {
     return `${PLUGIN_ARCHIVE_DIR}/${name}`;
   }
 
-  /** Moves whatever is now at plugins/JAR to a .failed archive, then the archived old jar back. */
-  private async restoreOld(server: string, jar: string, archive: string): Promise<string> {
+  /**
+   * Moves whatever is now at plugins/JAR to a .failed archive, then the archived old jar back. ok is
+   * false when the old jar may not be back in plugins/, which blocks every automatic restart.
+   */
+  private async restoreOld(server: string, jar: string, archive: string): Promise<{ ok: boolean; text: string }> {
     let failedPath: string | undefined;
     try {
       if ((await this.client.updaterList(server, "plugins")).some((a) => a.name === jar)) {
@@ -688,10 +711,35 @@ export class PluginUpdater {
         await this.client.updaterMove(server, `plugins/${jar}`, failedPath);
       }
       await this.client.updaterMove(server, archive, `plugins/${jar}`);
-      return `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.`;
+      return { ok: true, text: `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.` };
     } catch (err) {
-      return `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}${failedPath ? `, and the new one may be in ${failedPath}` : ""}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.`;
+      return {
+        ok: false,
+        text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}${failedPath ? `, and the new one may be in ${failedPath}` : ""}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.`,
+      };
     }
+  }
+
+  /**
+   * After the archive move reported an error, which may have come after the panel moved the jar
+   * anyway (such as a timeout): finds the jar, and moves it back if it is only in the archive.
+   */
+  private async reconcileArchiveMove(server: string, jar: string, archive: string, error: string): Promise<{ ok: boolean; text: string }> {
+    const archiveName = archive.slice(PLUGIN_ARCHIVE_DIR.length + 1);
+    const where = await Promise.all([this.client.updaterList(server, "plugins"), this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)])
+      .then(([plugins, archived]) => ({ inPlugins: plugins.some((a) => a.name === jar), inArchive: archived.some((a) => a.name === archiveName) }))
+      .catch(() => undefined);
+    const failed = `Archiving the old jar to ${archive} failed (${error}).`;
+    if (where?.inPlugins && !where.inArchive) return { ok: true, text: `${failed} plugins/${jar} is still in place; nothing was changed.` };
+    if (where && !where.inPlugins && where.inArchive) {
+      try {
+        await this.client.updaterMove(server, archive, `plugins/${jar}`);
+        return { ok: true, text: `${failed} The panel had moved it anyway, so it was moved back to plugins/${jar}; nothing else was changed.` };
+      } catch (err) {
+        return { ok: false, text: `${failed} The panel had moved it anyway, and MOVING IT BACK FAILED (${(err as Error).message}): it is in ${archive}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.` };
+      }
+    }
+    return { ok: false, text: `${failed} Where the jar is now could not be confirmed. Ask the owner to check that plugins/${jar} is in place (or in ${archive}) before the next restart.` };
   }
 
   /** Players online from the `list` command, or undefined when it can't be read. */
@@ -705,25 +753,47 @@ export class PluginUpdater {
     }
   }
 
-  /** Restarts and returns the log lines written since, once the server prints "Done (...)!". */
-  private async restartAndWait(server: string): Promise<string[] | undefined> {
-    const before = await this.client.updaterReadText(server, LOG).catch(() => "");
-    await this.client.setPower(server, "restart");
+  /**
+   * Decides whether a restart may happen now. The log baseline is read first, so the only call
+   * between the 0-player check and the restart request is the request itself. Without a baseline
+   * a new boot can't be told from the last one, so there is no restart.
+   */
+  private async restartGate(server: string): Promise<{ baseline: string } | { refused: string }> {
+    const baseline = await this.client.updaterReadText(server, LOG).catch(() => undefined);
+    if (baseline === undefined) return { refused: "logs/latest.log could not be read first, so a new boot could not be told from the last one" };
+    const players = await this.onlinePlayers(server);
+    if (players !== 0) return { refused: players === undefined ? "could not confirm that no players are online" : `${players} player(s) online` };
+    return { baseline };
+  }
+
+  /**
+   * Sends restart and returns the log lines written since baseline, once the server prints
+   * "Done (...)!"; or the request's error, or a timeout.
+   */
+  private async restartAndWait(server: string, baseline: string): Promise<{ lines: string[] } | { error: string } | { timeout: true }> {
+    try {
+      await this.client.setPower(server, "restart");
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
     const deadline = Date.now() + this.restartTimeoutMs;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.pollMs));
       const log = await this.client.updaterReadText(server, LOG).catch(() => undefined);
       if (log === undefined) continue;
-      // A rotated log starts over; one that wasn't rotated only gained lines at the end.
-      const fresh = before && log.startsWith(before) ? log.slice(before.length) : log === before ? "" : log;
+      // Until the log rotates it still starts with the baseline, so only its new lines count; a
+      // rotated log belongs to the new boot.
+      const fresh = log.startsWith(baseline) ? log.slice(baseline.length) : log;
       const lines = fresh.split("\n").map(cleanConsoleLine);
-      if (lines.some((l) => /Done \([\d.,]+s\)!/.test(l))) return lines;
+      if (lines.some((l) => /Done \([\d.,]+s\)!/.test(l))) return { lines };
     }
-    return undefined;
+    return { timeout: true };
   }
 
   private loadResult(lines: string[], name: string, version: string, jar: string): { ok: boolean; text: string } {
-    const enabled = lines.some((l) => l.includes(`Enabling ${name} v${version}`));
+    // The version is compared whole, so "v5.5.70" never counts as 5.5.7.
+    const enable = new RegExp(`Enabling ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} v(\\S+)`);
+    const enabled = lines.some((l) => enable.exec(l)?.[1] === version);
     const errors = lines
       .filter((l) => (l.includes(jar) || l.includes(`[${name}]`) || l.includes(`${name} v`)) && /\b(ERROR|SEVERE)\b|Could not load|Error occurred while enabling/.test(l))
       .slice(0, 5)
@@ -733,37 +803,69 @@ export class PluginUpdater {
     return { ok: false, text: `failed: ${[...missing, ...errors].join(" | ")}` };
   }
 
-  private async restartAndVerify(server: string, staged: UpdateResult[]): Promise<string> {
-    const lines = await this.restartAndWait(server);
+  private async restartAndVerify(server: string, staged: UpdateResult[], baseline: string): Promise<string> {
     const timeout = `${Math.round(this.restartTimeoutMs / 1000)} seconds`;
-    if (!lines) {
+    const first = await this.restartAndWait(server, baseline);
+    if ("error" in first) {
+      for (const r of staged) r.load_result = `unknown: the restart request failed (${first.error}); the new jar is in plugins/ and loads at the next restart.`;
+      return `The restart request failed (${first.error}), so the server may not have restarted; nothing was rolled back.`;
+    }
+    if ("timeout" in first) {
       for (const r of staged) r.load_result = `unknown: the server did not print "Done" within ${timeout}; check read_console. Nothing was rolled back.`;
       return `Restarted with 0 players online, but the server did not finish starting within ${timeout}.`;
     }
     const failed: UpdateResult[] = [];
+    const kept: UpdateResult[] = [];
     for (const r of staged) {
-      const result = this.loadResult(lines, r.plugin, r.new_version!, r.jar);
+      const result = this.loadResult(first.lines, r.plugin, r.new_version!, r.jar);
       r.load_result = result.text;
-      if (result.ok) r.status = "enabled";
-      else failed.push(r);
+      if (result.ok) {
+        r.status = "enabled";
+        kept.push(r);
+      } else failed.push(r);
     }
     if (!failed.length) return "Restarted with 0 players online; every updated plugin enabled.";
 
     for (const r of failed) {
       const restored = await this.restoreOld(server, r.jar, r.archive_path!);
-      r.status = restored.startsWith("MOVING") ? "failed" : "rolled back";
-      r.reason = `Rolled back after the failed enable. ${restored}`;
+      r.status = restored.ok ? "rolled back" : "failed";
+      if (!restored.ok) r.needs_owner = true;
+      r.reason = `Rolled back after the failed enable. ${restored.text}`;
     }
     const rolledBack = failed.filter((r) => r.status === "rolled back");
-    if (!rolledBack.length) return "Restarted with 0 players online; some plugins failed to enable and could not be rolled back.";
-    if ((await this.onlinePlayers(server)) !== 0) {
-      for (const r of rolledBack) r.load_result += " | The old jar is back and loads at the next restart (players are online now, or the count could not be read).";
-      return "Restarted with 0 players online; some plugins failed and were rolled back, but the server was not restarted again because players may be online.";
+    const later = " | The old jar is back and loads at the next restart.";
+    if (failed.some((r) => r.needs_owner)) {
+      for (const r of rolledBack) r.load_result += later;
+      return "Restarted with 0 players online; some plugins failed to enable and could not all be moved back, so the server was not restarted again. Ask the owner to check plugins/ before the next restart.";
     }
-    const again = await this.restartAndWait(server);
+    const gate = await this.restartGate(server);
+    if ("refused" in gate) {
+      for (const r of rolledBack) r.load_result += later;
+      return `Restarted with 0 players online; some plugins failed and were rolled back, but the server was not restarted again (${gate.refused}).`;
+    }
+    const again = await this.restartAndWait(server, gate.baseline);
+    if (!("lines" in again)) {
+      const why = "error" in again ? `the second restart request failed (${again.error})` : `the server did not print "Done" within ${timeout} after the rollback restart`;
+      for (const r of rolledBack) r.load_result += ` | The old jar is back, but its load was not confirmed: ${why}.`;
+      for (const r of kept) {
+        r.status = "unconfirmed";
+        r.load_result += ` | Not confirmed after the rollback restart: ${why}.`;
+      }
+      return `Restarted with 0 players online; some plugins failed and were rolled back, but ${why}.`;
+    }
     for (const r of rolledBack) {
-      const old = again ? this.loadResult(again, r.plugin, r.old_version!, r.jar) : undefined;
-      r.load_result += ` | After the rollback restart, the old version ${old ? (old.ok ? "enabled again" : old.text) : `was not confirmed: the server did not print "Done" within ${timeout}`}.`;
+      const old = this.loadResult(again.lines, r.plugin, r.old_version!, r.jar);
+      r.load_result += ` | After the rollback restart, the old version ${old.ok ? "enabled again" : old.text}.`;
+    }
+    // Updates that enabled on the first boot are checked again, but not rolled back: that would need a third restart.
+    for (const r of kept) {
+      const now = this.loadResult(again.lines, r.plugin, r.new_version!, r.jar);
+      if (now.ok) r.load_result += " | Enabled again after the rollback restart.";
+      else {
+        r.status = "failed";
+        r.load_result += ` | After the rollback restart: ${now.text}`;
+        r.reason = "Enabled on the first boot but not after the rollback restart; not rolled back, since that would need a third restart. The old jar is in archive_path.";
+      }
     }
     return "Restarted with 0 players online; some plugins failed to enable, were rolled back, and the server was restarted once more.";
   }

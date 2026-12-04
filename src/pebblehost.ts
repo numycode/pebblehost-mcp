@@ -62,7 +62,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
     disableDestructiveTools: isTrue(env.PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS),
     enablePluginUpdater: isTrue(env.PEBBLEHOST_ENABLE_PLUGIN_UPDATER),
-    pluginMinAgeHours: minAgeHours(env.PEBBLEHOST_PLUGIN_MIN_AGE_HOURS),
+    // Only read when the updater is on, so a bad value never breaks startup without it.
+    pluginMinAgeHours: isTrue(env.PEBBLEHOST_ENABLE_PLUGIN_UPDATER) ? minAgeHours(env.PEBBLEHOST_PLUGIN_MIN_AGE_HOURS) : undefined,
   };
 }
 
@@ -109,6 +110,8 @@ interface ConsoleOptions {
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
 
 const LATEST_LOG = "logs/latest.log";
+const UPDATER_TEXT_FILES = [LATEST_LOG, "version_history.json", ".paper/version_history.json"] as const;
+export type UpdaterTextFile = (typeof UPDATER_TEXT_FILES)[number];
 // A plain jar file name directly in plugins/.
 const PLUGIN_JAR_PATH = /^plugins\/[A-Za-z0-9][A-Za-z0-9_+() -]*(?:\.[A-Za-z0-9_+() -]+)*\.jar$/;
 // The part after NAME. in an archived jar: a UTC timestamp, optionally after "failed.".
@@ -264,9 +267,12 @@ export class PebbleHostClient {
     return this.listAttributes(server, directory);
   }
 
-  /** The raw text of logs/latest.log or version_history.json; never returned to a client as is. */
-  async updaterReadText(server: string, path: "logs/latest.log" | "version_history.json"): Promise<string> {
-    if (path !== LATEST_LOG && path !== "version_history.json") throw new Error(`Refused: the updater can't read ${path}.`);
+  /**
+   * The raw text of logs/latest.log or Paper's version_history.json (in the root on older Paper, in
+   * .paper/ on newer); never returned to a client as is.
+   */
+  async updaterReadText(server: string, path: UpdaterTextFile): Promise<string> {
+    if (!UPDATER_TEXT_FILES.includes(path)) throw new Error(`Refused: the updater can't read ${path}.`);
     return this.readText(server, path);
   }
 
@@ -624,7 +630,8 @@ export class PebbleHostClient {
     url.searchParams.set("directory", `/${relative(directory)}`);
     const form = new FormData();
     form.append("files", new Blob([bytes]), name);
-    const res = await fetch(url, { method: "POST", body: form, headers: { "User-Agent": USER_AGENT } });
+    // A stalled upload would hold plugin_update's lock with the old jar out of plugins/, so it has a deadline too.
+    const res = await fetch(url, { method: "POST", body: form, headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(5 * 60_000) });
     if (!res.ok) throw new Error(`Upload failed: ${describeError(res.status, await res.text())}`);
   }
 

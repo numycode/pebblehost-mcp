@@ -41,6 +41,12 @@ const consoleReplies = new Map<string, string[]>();
 const powers: string[] = [];
 let onPower: ((signal: string) => void) | undefined;
 let uploadMode = "ok" as "ok" | "fail" | "corrupt";
+// Failure hooks: uploads of these names fail; renames from a matching path fail before moving, or
+// move and then report an error (as a timeout after the panel acted would); power requests fail.
+const failUploads = new Set<string>();
+let renameFails: ((from: string) => boolean) | undefined;
+let renameErrorsAfter: ((from: string) => boolean) | undefined;
+let powerFails = false;
 const norm = (p: string) => p.replace(/^\/+|\/+$/g, "");
 const parentOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -61,7 +67,7 @@ const http = createServer(async (req, res) => {
       headers: { "Content-Type": req.headers["content-type"] ?? "" },
     }).formData();
     const file = form.get("files") as File;
-    if (uploadMode === "fail") return json(500, { errors: [{ code: "UploadFailed", status: "500", detail: "disk full" }] });
+    if (uploadMode === "fail" || failUploads.has(file.name)) return json(500, { errors: [{ code: "UploadFailed", status: "500", detail: "disk full" }] });
     uploads.push({ directory: url0.searchParams.get("directory"), name: file.name, content: await file.text() });
     const bytes = Buffer.from(await file.arrayBuffer());
     const path = [norm(url0.searchParams.get("directory") ?? ""), file.name].filter(Boolean).join("/");
@@ -110,6 +116,7 @@ const http = createServer(async (req, res) => {
   }
   if (rest === "power" && req.method === "POST") {
     const { signal } = JSON.parse(await body(req));
+    if (powerFails) return json(500, { errors: [{ code: "DaemonError", status: "500", detail: "node unreachable" }] });
     powers.push(signal);
     onPower?.(signal);
     return json(204);
@@ -120,12 +127,14 @@ const http = createServer(async (req, res) => {
     if (rest === "files/create-folder") dirs.add([norm(calls.at(-1)!.body.root), calls.at(-1)!.body.name].filter(Boolean).join("/"));
     if (rest === "files/rename") {
       for (const { from, to } of calls.at(-1)!.body.files) {
+        if (renameFails?.(from)) return json(500, { errors: [{ code: "RenameFailed", status: "500", detail: "rename failed" }] });
         // Like Wings: a rename never replaces an existing file.
         if (binFiles.has(to)) return json(400, { errors: [{ code: "FileExists", status: "400", detail: "exists" }] });
         if (binFiles.has(from)) {
           binFiles.set(to, binFiles.get(from)!);
           binFiles.delete(from);
         }
+        if (renameErrorsAfter?.(from)) return json(504, { errors: [{ code: "GatewayTimeout", status: "504", detail: "timed out" }] });
       }
     }
     if (rest === "files/upload") return json(200, { object: "signed_url", attributes: { url: `${panelUrl}/upload?token=signed` } });
@@ -868,10 +877,15 @@ function resetServer(installed: Record<string, Buffer> = {}) {
   powers.length = 0;
   onPower = undefined;
   uploadMode = "ok";
+  failUploads.clear();
+  renameFails = undefined;
+  renameErrorsAfter = undefined;
+  powerFails = false;
   running = true;
   silent = false;
   dirs.add("plugins");
   files.delete("version_history.json");
+  files.delete(".paper/version_history.json");
   files.set("logs/latest.log", "[11:00:00 INFO]: Done (5.0s)! For help, type \"help\"\n");
   consoleReplies.clear();
   consoleReplies.set("version", [`[12:00:01 INFO]: This server is running Paper version ${MC}-12-main@abc (MC: ${MC}) (Implementing API version ${MC}-R0.1-SNAPSHOT)`]);
@@ -908,8 +922,9 @@ test("the plugin updater tools register only with PEBBLEHOST_ENABLE_PLUGIN_UPDAT
 
   assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY }).enablePluginUpdater, false);
   assert.equal(updaterClient.pluginMinAgeHours, 72);
-  assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "24" }).pluginMinAgeHours, 24);
-  assert.throws(() => loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "-1" }), /MIN_AGE_HOURS/);
+  assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_ENABLE_PLUGIN_UPDATER: "true", PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "24" }).pluginMinAgeHours, 24);
+  assert.throws(() => loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_ENABLE_PLUGIN_UPDATER: "true", PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "-1" }), /MIN_AGE_HOURS/);
+  assert.equal(loadConfig({ PEBBLEHOST_API_KEY: KEY, PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: "-1" }).pluginMinAgeHours, undefined, "ignored with the updater off");
 
   // upload_file_from_url and upload_local_file still refuse plugin jars with the updater on.
   calls.length = 0;
@@ -994,6 +1009,11 @@ test("plugin_updates_check skips pre-release, young, incompatible, unhashed, off
     lpVersion("5.5.76", good, { hash: null }),
     lpVersion("5.5.75", good, { url: "https://evil.example/LuckPerms-Bukkit-5.5.75.jar" }),
     lpVersion("5.5.74-SNAPSHOT", good),
+    // The primary file doesn't match the registry pattern; a matching secondary file is never picked instead.
+    { ...lpVersion("5.5.73", good), files: [
+      { url: "https://cdn.modrinth.com/data/Vebnzrzj/LuckPerms-Fabric-5.5.73.jar", filename: "LuckPerms-Fabric-5.5.73.jar", primary: true, hashes: { sha512: sha("sha512", good) } },
+      { url: "https://cdn.modrinth.com/data/Vebnzrzj/LuckPerms-Bukkit-5.5.73.jar", filename: "LuckPerms-Bukkit-5.5.73.jar", primary: false, hashes: { sha512: sha("sha512", good) } },
+    ] },
     lpVersion("5.5.70", LP_NEW),
     lpVersion("5.5.60", good),
     lpVersion("5.5.5", good, { type: "beta" }),
@@ -1005,7 +1025,7 @@ test("plugin_updates_check skips pre-release, young, incompatible, unhashed, off
   assert.deepEqual(lp.candidate, { version: "5.5.70", published: OLD, hash_type: "sha512", compatibility: `declared for Minecraft ${MC}`, file: "LuckPerms-Bukkit-5.5.70.jar" });
   assert.equal(lp.major_update?.version, "6.0.0");
   const skipped = lp.skipped!.join("\n");
-  for (const re of [/5\.5\.80: pre-release/, /5\.5\.79: published .* less than 72 hours/, /5\.5\.78: not declared for Minecraft 26\.3/, /5\.5\.77: not for Paper/, /5\.5\.76: no published sha512/, /5\.5\.75: Refused: evil\.example is not an allowed host/, /5\.5\.74-SNAPSHOT: pre-release/]) {
+  for (const re of [/5\.5\.80: pre-release/, /5\.5\.79: published .* less than 72 hours/, /5\.5\.78: not declared for Minecraft 26\.3/, /5\.5\.77: not for Paper/, /5\.5\.76: no published sha512/, /5\.5\.75: Refused: evil\.example is not an allowed host/, /5\.5\.74-SNAPSHOT: pre-release/, /5\.5\.73: primary file LuckPerms-Fabric-5\.5\.73\.jar does not match/]) {
     assert.match(skipped, re);
   }
   assert.doesNotMatch(skipped, /5\.5\.5:|5\.5\.60|5\.5\.70/, "older and accepted builds are not listed as skipped");
@@ -1064,6 +1084,15 @@ test("plugin_update refuses a bad hash, missing hash, wrong name, missing depend
   // The source says 5.5.70, but the jar inside says 6.0.0.
   const sneaky = pluginJar("LuckPerms", "6.0.0");
   assert.match((await run([lpVersion("5.5.70", sneaky)], { [url]: bytesOf(sneaky) })).reason!, /major version change; plugin_update never does those/);
+  // The old jar provides a name another plugin may depend on; the new one drops it.
+  resetServer({ "LuckPerms.jar": pluginJar("LuckPerms", "5.5.10", "provides: [LuckPermsAPI]\n") });
+  {
+    const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+    const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+    assert.match(r.reason!, /no longer provides LuckPermsAPI/);
+    assert.ok(![...binFiles.keys()].some((p) => p.startsWith("old-jars")));
+    assert.deepEqual(powers, []);
+  }
   const older = pluginJar("LuckPerms", "5.5.1");
   assert.match((await run([lpVersion("5.5.70", older)], { [url]: bytesOf(older) })).reason!, /not newer than 5\.5\.10/);
   assert.match((await run([lpVersion("5.5.70", LP_NEW)], { [url]: redirectTo("https://evil.example/lp.jar") })).reason!, /evil\.example is not an allowed host/);
@@ -1190,7 +1219,7 @@ test("after a restart, a plugin that fails to enable is rolled back and the serv
   const [lp, vb] = result.results;
   assert.deepEqual(powers, ["restart", "restart"]);
   assert.equal(lp.status, "enabled");
-  assert.equal(lp.load_result, "enabled v5.5.70, with no load or enable errors in logs/latest.log");
+  assert.equal(lp.load_result, "enabled v5.5.70, with no load or enable errors in logs/latest.log | Enabled again after the rollback restart.");
   assert.equal(vb.status, "rolled back");
   assert.equal(vb.hash_checked, "sha256 matched the published hash");
   assert.match(vb.load_result!, /^failed: no "Enabling ViaBackwards v5\.12\.3" line.*\[12:01:01 ERROR\]: Error occurred while enabling ViaBackwards v5\.12\.3.*old version enabled again/);
@@ -1255,6 +1284,15 @@ test("the Minecraft version is read from Paper 26.x's version line and latest.lo
   files.set("logs/latest.log", "[12:00:00] [Server thread/INFO]: Done (5.0s)!\n");
   assert.equal(await updater.minecraftVersion("5f1680e2"), "26.2");
 
+  // Newer Paper keeps version_history.json in .paper/; it counts as a source too.
+  files.set(".paper/version_history.json", JSON.stringify({ currentVersion: "26.2-135-ver/26.2@e4d6dfd (MC: 26.2)" }));
+  consoleReplies.set("version", ["[12:00:01 INFO]: Checking version, please wait..."]);
+  assert.equal(await updater.minecraftVersion("5f1680e2"), "26.2");
+  files.set(".paper/version_history.json", JSON.stringify({ currentVersion: "x (MC: 26.1.2)" }));
+  consoleReplies.set("version", [PAPER_262_VERSION]);
+  await assert.rejects(updater.minecraftVersion("5f1680e2"), /unclear \(the version command says 26\.2, \.paper\/version_history\.json says 26\.1\.2\)/);
+  files.delete(".paper/version_history.json");
+
   // Disagreeing sources refuse, and so does nothing at all.
   files.set("logs/latest.log", PAPER_262_LOG.replace("server version 26.2", "server version 26.1.2"));
   await assert.rejects(updater.check("5f1680e2"), /unclear \(the version command says 26\.2, logs\/latest\.log says 26\.1\.2\)/);
@@ -1263,4 +1301,120 @@ test("the Minecraft version is read from Paper 26.x's version line and latest.lo
   await assert.rejects(updater.check("5f1680e2"), /could not be determined/);
   await assert.rejects(updater.update("5f1680e2", ["multiverse-core-5.8.1.jar"], false), /could not be determined/);
   assert.equal(calls.filter((c) => c.path === "files/rename").length, 0);
+});
+
+const MV_OLD = pluginJar("Multiverse-Core", "5.8.1");
+const MV_NEW = pluginJar("Multiverse-Core", "5.8.2");
+const MV_URL = "https://cdn.modrinth.com/data/3wmN97b8/multiverse-core-5.8.2.jar";
+const mvRoutes = {
+  "https://api.modrinth.com/v2/project/3wmN97b8/version": jsonOf([
+    { version_number: "5.8.2", version_type: "release", date_published: OLD, loaders: ["paper"], game_versions: [MC], files: [{ url: MV_URL, filename: "multiverse-core-5.8.2.jar", primary: true, hashes: { sha512: sha("sha512", MV_NEW) } }] },
+  ]),
+  [MV_URL]: bytesOf(MV_NEW),
+};
+const MV_JAR = "multiverse-core-5.8.1.jar";
+const boot = (...lines: string[]) => [...lines, "[12:05:00 INFO]: Done (3.0s)! For help, type \"help\"", ""].join("\n");
+
+test("plugin_update finds a jar after a move that reported an error, and never restarts while one may be missing", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], mvRoutes));
+  const isArchive = (from: string) => from.startsWith("old-jars/plugins/LuckPerms.jar.");
+
+  // The upload fails and moving the old jar back fails too: the other jar is staged, but nothing restarts.
+  resetServer({ "LuckPerms.jar": LP_OLD, [MV_JAR]: MV_OLD });
+  failUploads.add("LuckPerms.jar");
+  renameFails = isArchive;
+  const blocked = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar", MV_JAR], true);
+  const [lp, mv] = blocked.results;
+  assert.equal(lp.status, "failed");
+  assert.equal(lp.needs_owner, true);
+  assert.match(lp.reason!, /MOVING THE OLD JAR BACK FAILED/);
+  assert.equal(mv.status, "staged");
+  assert.match(blocked.restart, /Not restarted: LuckPerms\.jar may not be in plugins\//);
+  assert.deepEqual(powers, []);
+
+  // The archive move reports an error after the panel moved the jar: it is moved back, and nothing else changes.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  renameErrorsAfter = (from) => from === "plugins/LuckPerms.jar";
+  const moved = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+  assert.equal(moved.status, "failed");
+  assert.equal(moved.needs_owner, undefined);
+  assert.match(moved.reason!, /The panel had moved it anyway, so it was moved back to plugins\/LuckPerms\.jar/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+  assert.ok(![...binFiles.keys()].some((p) => p.startsWith("old-jars/plugins/")));
+
+  // The same error when the jar never moved: it is left in place.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  renameFails = (from) => from === "plugins/LuckPerms.jar";
+  const stayed = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+  assert.match(stayed.reason!, /plugins\/LuckPerms\.jar is still in place; nothing was changed/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+
+  // Moved anyway, and moving it back fails: the owner must check, so no restart even with another jar staged.
+  resetServer({ "LuckPerms.jar": LP_OLD, [MV_JAR]: MV_OLD });
+  renameErrorsAfter = (from) => from === "plugins/LuckPerms.jar";
+  renameFails = isArchive;
+  const stuck = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar", MV_JAR], true);
+  assert.equal(stuck.results[0].needs_owner, true);
+  assert.match(stuck.results[0].reason!, /MOVING IT BACK FAILED/);
+  assert.equal(stuck.results[1].status, "staged");
+  assert.deepEqual(powers, []);
+});
+
+test("plugin_update restarts only with a log baseline, keeps results when the restart request fails, and matches enable versions exactly", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], mvRoutes));
+
+  // Without a readable log first, a new boot can't be told from the last one: no restart.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  files.delete("logs/latest.log");
+  const noLog = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+  assert.match(noLog.restart, /Not restarted: logs\/latest\.log could not be read first/);
+  assert.equal(noLog.results[0].status, "staged");
+  assert.deepEqual(powers, []);
+
+  // A failed restart request still returns every result with its archive path.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  powerFails = true;
+  const noPower = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+  assert.match(noPower.restart, /The restart request failed .*node unreachable.*nothing was rolled back/);
+  assert.equal(noPower.results[0].status, "staged");
+  assert.equal(noPower.results[0].archive_path, `old-jars/plugins/LuckPerms.jar.${STAMP}`);
+  assert.match(noPower.results[0].load_result!, /^unknown: the restart request failed/);
+
+  // "v5.5.701" is not 5.5.70: rolled back, and the old version is checked after the second boot.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const boots = [boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.701"), boot("[12:02:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.10")];
+  onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
+  const exact = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.deepEqual(powers, ["restart", "restart"]);
+  assert.equal(exact.status, "rolled back");
+  assert.match(exact.load_result!, /no "Enabling LuckPerms v5\.5\.70" line.*old version enabled again/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+});
+
+test("after the rollback restart, updates kept from the first boot are checked again", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], mvRoutes));
+  const first = boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70", "[12:01:01 ERROR]: Error occurred while enabling Multiverse-Core v5.8.2");
+
+  // LuckPerms enabled on the first boot but not on the second: reported, not rolled back (no third restart).
+  resetServer({ "LuckPerms.jar": LP_OLD, [MV_JAR]: MV_OLD });
+  const boots = [first, boot("[12:02:00 INFO]: [Multiverse-Core] Enabling Multiverse-Core v5.8.1")];
+  onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
+  const result = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar", MV_JAR], true);
+  const [lp, mv] = result.results;
+  assert.deepEqual(powers, ["restart", "restart"]);
+  assert.equal(mv.status, "rolled back");
+  assert.match(mv.load_result!, /old version enabled again/);
+  assert.equal(lp.status, "failed");
+  assert.match(lp.load_result!, /^enabled v5\.5\.70.*After the rollback restart: failed: no "Enabling LuckPerms v5\.5\.70" line/);
+  assert.match(lp.reason!, /third restart/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+
+  // The second boot never finishes: the kept update is unconfirmed, not still "enabled".
+  resetServer({ "LuckPerms.jar": LP_OLD, [MV_JAR]: MV_OLD });
+  onPower = () => files.set("logs/latest.log", powers.length === 1 ? first : "[12:02:00 INFO]: Loading libraries...\n");
+  const slow = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar", MV_JAR], true);
+  assert.equal(slow.results[0].status, "unconfirmed");
+  assert.match(slow.results[0].load_result!, /Not confirmed after the rollback restart: the server did not print "Done"/);
+  assert.match(slow.results[1].load_result!, /old jar is back, but its load was not confirmed/);
+  assert.match(slow.restart, /did not print "Done"/);
 });

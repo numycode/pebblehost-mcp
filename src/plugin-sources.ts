@@ -16,8 +16,9 @@ export interface PluginSourceEntry {
   /** The `name` the jar's plugin.yml (or paper-plugin.yml) must have, before and after the update. */
   name: string;
   /**
-   * Exactly one source: the plugin's own official project. For Modrinth, file (optional) must match
-   * the version's primary file name, for projects that publish several builds per release.
+   * Exactly one source: the plugin's own official project. For Modrinth, the version's primary file
+   * (or its only file) is always the one used; file (optional) must match its name, or the version
+   * is skipped. It never selects another file of the version.
    */
   source: PluginSource;
 }
