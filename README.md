@@ -16,7 +16,7 @@ Tools marked **destructive** start their description with `DESTRUCTIVE:` and say
 | --- | --- |
 | `get_server_status` | Online state (offline, starting, running, stopping), uptime, CPU, RAM, disk, and network usage against the plan's limits. |
 | `set_power` | `start`, `stop`, or `restart`. Stop and restart shut down cleanly, saving the world. |
-| `kill_server` | **Destructive.** Ends the process without saving. Only for when stop hangs. |
+| `kill_server` | **Destructive.** Ends the process without saving. Only for when stop hangs. Left out with `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS`. |
 | `list_servers` | Lists the servers the tools may act on (only the configured one unless all servers are allowed). |
 
 ### Console and players
@@ -70,7 +70,7 @@ Claude can never assign ranks or op:
 
 ### Secrets
 
-- File tools never read, download, change, move, or restore files that may hold secrets: any path with `secret` in a folder or file name (such as `eagler_forwarding.secret`), databases (`.db`, `.sqlite`, `.h2*`), `plugins/LuckPerms/config.yml`, `plugins/AuthMe/config.yml`, and everything in `plugins/BungeeGuard/`. Names are matched case-insensitively after decoding and normalizing the path. `list_files` still shows the names.
+- File tools never read, download, change, move, or restore files that may hold secrets: any path with `secret` in a folder or file name (such as `eagler_forwarding.secret`), databases (`.db`, `.sqlite`, `.h2*`), `plugins/LuckPerms/config.yml`, `plugins/AuthMe/config.yml`, everything in `plugins/BungeeGuard/`, and config snapshots in `mcp-config-snapshots/`. `plugins/AuthMe/config.yml` is reachable only through `config_get` and `config_set` (see [Plugin configs](#plugin-configs)). Names are matched case-insensitively after decoding and normalizing the path. `list_files` still shows the names.
 - File, console, and log text (`read_file`, `read_console`, `list_players`, the `lp_*` tools, `velocity_logs`) has the value of every `key=value` or `key: value` line redacted when the key contains `secret`, `password`, `passwd`, `token`, `apikey`, `api-key`, `private`, or `credential`, such as `management-server-secret=[redacted]`. `get_startup_settings` hides the values of startup variables with such names.
 - `edit_file` matches against the redacted text, so a guessed value always reads as not found. When content read with redactions is written back with `write_file` or `edit_file`, unchanged redacted lines get their real values; a `[redacted]` line that was changed or added is refused, so the placeholder never overwrites a real value. To set a new value, write it out in full.
 - Not covered: backups (`get_backup_download_link` gives the whole server, secrets included) and secrets in multi-line values or under other key names.
@@ -101,7 +101,40 @@ Only when `VPS_SSH_HOST` is set (see [Velocity VPS tools](#velocity-vps-tools)).
 | `restore_files` | Restores files deleted to the trash. |
 | `compress_files` | **Destructive.** Only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. Zips files or folders from one folder into an archive in that folder, not in `plugins/`. |
 
+`delete_files` and `restore_files` are left out with `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS`.
+
 Files that control ranks or op can be read but not changed; see [Rank guard](#rank-guard).
+
+### Plugin configs
+
+`config_get` and `config_set` read and change plugin configs listed in [`src/config-policy.ts`](src/config-policy.ts), and nothing else. Every other file, including `plugins/LuckPerms/config.yml`, BungeeGuard, and databases, stays blocked. Today the list has one file: `plugins/AuthMe/config.yml` (path matched case-insensitively).
+
+| Tool | What it does |
+| --- | --- |
+| `config_get` | Parses the config on the MCP server and returns it as YAML, the whole file or the section at a dotted `key`, with every secret value replaced by `[redacted]`. The raw file never leaves the MCP server. |
+| `config_set` | **Destructive.** Changes one existing value at a dotted `key`, such as `settings.sessions.enabled`, to `value` given as JSON. Returns the old and new values, so undo is another `config_set` with the old value. |
+
+Secrets are masked by `config_get` and refused by `config_set` when any key name on the path contains `secret`, `password`, `passwd`, `token`, `apikey`/`api-key`, `private`, `credential`, `license`/`licence`, `clientid`/`client-id`, `username`/`user-name`, `account`, or `mailaddress`/`mail-address`, or ends in `key`; and at these explicit paths, whatever their names: `Protection.geoIpDatabase.licenseKey`, `Protection.geoIpDatabase.clientId`, `DataSource.mySQLUsername`, `DataSource.mySQLPassword`, `Email.mailAccount`, `Email.mailPassword`, `Email.mailAddress`, `Hooks.proxySharedSecret`. Over-matching only hides more; a hidden value that you need changed must be changed in the panel.
+
+In AuthMe's config, `config_set` can change keys under `settings`, `Protection`, `Security`, `Purge`, `limbo`, and `GroupOptions` (exact case), except `settings.security.passwordHash` and `settings.security.legacyHashes` and the secrets above. `DataSource`, `Email`, `Hooks`, `ExternalBoardOptions`, `BackupSystem`, and anything else are not writable. It also refuses:
+
+- keys that don't exist yet (no new keys) and whole sections (set the values inside one by one);
+- a value of another type than the current one: `true`/`false`, a whole number for a whole number, a number, a string, or a list of strings, numbers, or booleans of one type (a list is replaced whole; maps are never written);
+- strings longer than 500 characters or with line breaks or control characters, and lists longer than 200 items;
+- files with parse errors, duplicate keys, several documents, anchors, aliases, explicit or custom tags, or `<<` merge keys (`config_get` refuses them too).
+
+Configs are parsed as YAML 1.1, as Bukkit's SnakeYAML reads them, so `yes`, `on`, and `off` count as booleans and new strings that look like them are quoted. The change replaces only the bytes of the target value in the file, so comments, indentation, and every other line stay exactly as they were. Before writing, `config_set` re-parses the new text and refuses unless the target holds the new value and every other value, secrets included, is unchanged.
+
+Each change runs in this order, stopping at the first failure:
+
+1. Read and parse the config, and check the request.
+2. Write the exact raw original to `mcp-config-snapshots/<path with / replaced by __>.<UTC timestamp>.yml`, such as `mcp-config-snapshots/plugins__AuthMe__config.yml.2026-12-04T12-00-00-000Z.yml`, and read it back to confirm. If that fails, the config is not changed.
+3. Read the config again, and refuse if it changed since step 1.
+4. Write the new text, read it back, and check that it parses and holds the new value; if not, the error names the snapshot.
+
+Snapshots hold the real secret values, so no file tool reads, downloads, edits, writes, moves, deletes, or restores anything in `mcp-config-snapshots/`, and there is no restore tool: the owner can restore a snapshot in the panel if needed. Snapshots are never deleted automatically, so clean the folder up in the panel from time to time.
+
+AuthMe reads config changes only after a reload: run `authme reload` with `send_command` (allowed) after `config_set`.
 
 File paths are relative to the server root, such as `server.properties` or `plugins/LuckPerms/config.yml`. Binary files can't be read or written as text; jars and archives can be deleted but not created, moved, or renamed (see [Rank guard](#rank-guard)).
 
@@ -114,6 +147,8 @@ File paths are relative to the server root, such as `server.properties` or `plug
 | `get_backup_download_link` | Download link for a backup. PebbleHost only serves exported backups, so the first call on an unexported backup starts the export; call again once it finishes. |
 | `restore_backup` | **Destructive.** Replaces the current files with the backup, which can bring back old ops or LuckPerms data. If PebbleHost lists a restore fee, it refuses unless `accept_restore_fee` is set. |
 | `delete_backup` | **Destructive.** Permanently deletes a backup. |
+
+`restore_backup` and `delete_backup` are left out with `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS`.
 
 ### Server settings and version
 
@@ -148,6 +183,7 @@ These parts of the requested feature set are missing or limited because PebbleHo
 The tools were tested against a fake panel built from PebbleHost's API spec, and the live panel was checked to answer auth correctly, but not with a real server. Most likely to need adjustment:
 
 - `upload_local_file` passes the destination folder as a `directory` parameter on the signed upload URL, as the Pterodactyl panel does; PebbleHost's spec does not document it.
+- `config_set` writes its snapshot into `mcp-config-snapshots/` without creating the folder first, relying on the panel's file write creating missing folders, as Pterodactyl's Wings does. If it doesn't, the snapshot fails and the config is left unchanged.
 - `list_server_versions` shows version fields as PebbleHost returns them, since the spec leaves them unspecified.
 - `restore_files` passes the files' original paths; the spec does not say exactly how to name trashed files.
 
@@ -180,6 +216,7 @@ The server reads its settings from environment variables only; nothing is stored
 | `PEBBLEHOST_SERVER_ID` | Yes, for everything except `list_servers` | The server the tools act on: its 8-character identifier or UUID. Run `list_servers` once without it to find the identifier. |
 | `PEBBLEHOST_ALLOW_ALL_SERVERS` | No | Set to `true` to let tools act on other servers on the account through their `server` argument. Off by default. |
 | `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES` | No | Set to `true` to allow uploading plugin jars (`NAME.jar` directly in `plugins/`) and to turn on `compress_files`. Off by default; see [Rank guard](#rank-guard). |
+| `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS` | No | Set to `true` to leave out `delete_files`, `restore_files`, `restore_backup`, `delete_backup`, and `kill_server`, so no client can call them. Off by default (all tools registered). |
 | `PEBBLEHOST_PANEL_URL` | No | Panel base URL. Defaults to `https://panel.pebblehost.com`. |
 
 `.env.example` lists them. `.env` files are git-ignored, but this server does not load them itself; your MCP client passes the variables.

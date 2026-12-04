@@ -87,7 +87,8 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
   );
 
-  server.registerTool(
+  // Left out with PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS.
+  if (!client.destructiveToolsDisabled) server.registerTool(
     "kill_server",
     {
       title: "Force-kill the server process",

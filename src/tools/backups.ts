@@ -79,7 +79,8 @@ export function registerBackupTools({ server, client }: ToolContext) {
     },
   );
 
-  server.registerTool(
+  // Left out with PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS.
+  if (!client.destructiveToolsDisabled) server.registerTool(
     "restore_backup",
     {
       title: "Restore a backup",
@@ -107,7 +108,8 @@ export function registerBackupTools({ server, client }: ToolContext) {
     },
   );
 
-  server.registerTool(
+  // Left out with PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS.
+  if (!client.destructiveToolsDisabled) server.registerTool(
     "delete_backup",
     {
       title: "Delete a backup",

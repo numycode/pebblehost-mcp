@@ -14,6 +14,7 @@ import {
   redactSecrets,
   restoreRedacted,
 } from "./guard.js";
+import { maskedConfig, parseConfig, parseKey, planConfigChange, requireConfigPolicy, snapshotPath, verifyChange, type ConfigValue } from "./config-policy.js";
 
 export const DEFAULT_PANEL_URL = "https://panel.pebblehost.com";
 const USER_AGENT = "pebblehost-mcp/0.3.0";
@@ -30,6 +31,11 @@ export interface Config {
    * compress_files. Off by default, since a plugin jar runs arbitrary code (such as granting ranks).
    */
   allowJarsAndArchives?: boolean;
+  /**
+   * PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS: leave out delete_files, restore_files, restore_backup,
+   * delete_backup, and kill_server. Off by default.
+   */
+  disableDestructiveTools?: boolean;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -45,6 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     serverId: env.PEBBLEHOST_SERVER_ID?.trim() || undefined,
     allowAllServers: isTrue(env.PEBBLEHOST_ALLOW_ALL_SERVERS),
     allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
+    disableDestructiveTools: isTrue(env.PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS),
   };
 }
 
@@ -160,6 +167,11 @@ export class PebbleHostClient {
   /** Whether PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES is set. */
   get allowsJarsAndArchives(): boolean {
     return this.config.allowJarsAndArchives === true;
+  }
+
+  /** Whether PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS is set. */
+  get destructiveToolsDisabled(): boolean {
+    return this.config.disableDestructiveTools === true;
   }
 
   /**
@@ -291,6 +303,59 @@ export class PebbleHostClient {
     }
     await this.writeText(server, path, restoreRedacted(content.split(oldText).join(newText), raw));
     return count;
+  }
+
+  /**
+   * A config from config-policy.ts as YAML (the whole file or the subtree at key) with every secret
+   * value masked. The raw content is parsed here and never returned.
+   */
+  async configGet(server: string, path: string, key?: string): Promise<{ path: string; yaml: string }> {
+    const policy = requireConfigPolicy(path);
+    if (key !== undefined) parseKey(key);
+    return { path: policy.path, yaml: maskedConfig(policy, await this.readText(server, policy.path), key) };
+  }
+
+  /**
+   * Changes one existing value in a config from config-policy.ts (see planConfigChange for the
+   * rules). Saves the raw original to a snapshot and reads it back first, re-reads the config right
+   * before writing and refuses if it changed, and reads the result back to verify it.
+   */
+  async configSet(
+    server: string,
+    path: string,
+    key: string,
+    value: unknown,
+    now = new Date(),
+  ): Promise<{ path: string; key: string; old_value: ConfigValue; new_value: ConfigValue; snapshot: string }> {
+    const policy = requireConfigPolicy(path);
+    checkWritablePath(policy.path);
+    const raw = await this.readText(server, policy.path);
+    const plan = planConfigChange(policy, raw, key, value);
+
+    const snapshot = snapshotPath(policy, now);
+    try {
+      await this.writeText(server, snapshot, raw);
+      if ((await this.readText(server, snapshot)) !== raw) throw new Error("its content did not match");
+    } catch (err) {
+      throw new Error(`Refused: saving the snapshot ${snapshot} failed (${(err as Error).message}), so ${policy.path} was not changed.`);
+    }
+
+    if ((await this.readText(server, policy.path)) !== raw) {
+      throw new Error(`Refused: ${policy.path} changed while config_set was working, so it was not written. Call config_set again.`);
+    }
+    await this.writeText(server, policy.path, plan.newText);
+
+    const written = await this.readText(server, policy.path).catch(() => undefined);
+    try {
+      if (written === undefined) throw new Error();
+      parseConfig(written, policy.path);
+      verifyChange(policy, raw, written, parseKey(key), plan.newValue);
+    } catch {
+      throw new Error(
+        `${policy.path} was written but reading it back did not show the expected result. The original is in ${snapshot}; ask the owner to check the file.`,
+      );
+    }
+    return { path: policy.path, key, old_value: plan.oldValue, new_value: plan.newValue, snapshot };
   }
 
   async createFolder(server: string, path: string): Promise<void> {
