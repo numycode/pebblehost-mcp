@@ -387,6 +387,15 @@ test("a whole number set on a decimal setting is written with .0, so the setting
   await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [1.5, 2.5]);
   assert.equal(files.get(AUTHME), decimal);
 
+  // An empty list takes its type from all the new items: a decimal anywhere makes it decimal.
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", []);
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [3, 4.5]);
+  assert.match(files.get(AUTHME)!, /UnrestrictedName: \[3\.0, 4\.5\]\n/);
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", []);
+  await assert.rejects(client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [3, "x"]), /each item/);
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [1.5, 2.5]);
+  assert.equal(files.get(AUTHME), decimal);
+
   // Whole-number settings still take and write plain whole numbers.
   await client.configSet(ID, AUTHME, "settings.restrictions.maxRegPerIp", 3);
   assert.match(files.get(AUTHME)!, /\n        maxRegPerIp: 3\n/);

@@ -312,8 +312,11 @@ export function planConfigChange(policy: ConfigPolicy, raw: string, key: string,
     if (kinds.has(undefined) || kinds.size > 1) throw new Error(`Refused: ${key} is a list of mixed or empty values.`);
     if (!Array.isArray(value)) throw new Error(`Refused: ${key} is a list; pass a JSON array, which replaces the whole list.`);
     if (value.length > MAX_ITEMS) throw new Error(`Refused: ${key} takes at most ${MAX_ITEMS} items.`);
-    // An empty list keeps no element type, so any one scalar type is accepted.
-    const kind = ([...kinds][0] as Kind | undefined) ?? kindOfValue(value[0]);
+    // An empty list keeps no element type, so any one scalar type is accepted; whole numbers mixed
+    // with decimals count as decimals.
+    const incoming = new Set(value.map(kindOfValue));
+    if (incoming.has("integer") && incoming.has("number")) incoming.delete("integer");
+    const kind = ([...kinds][0] as Kind | undefined) ?? (incoming.size === 1 ? [...incoming][0] : kindOfValue(value[0]));
     if (value.length && !kind) throw new Error(`Refused: ${key} takes a list of strings, numbers, or booleans.`);
     for (const v of value) checkScalar(v, kind!, `each item of ${key}`);
     oldValue = (items as Scalar[]).map((i) => i.value as ConfigScalar);
