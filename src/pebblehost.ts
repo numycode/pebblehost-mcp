@@ -330,7 +330,8 @@ export class PebbleHostClient {
    * Changes one existing value in a config from config-policy.ts (see planConfigChange for the
    * rules). Saves the raw original to a snapshot and reads it back first, re-reads the config right
    * before writing and refuses if it changed, and reads the result back to verify it. Calls on the
-   * same server and config run one at a time, so parallel calls never overwrite each other.
+   * same server and config run one at a time within this process. Another process or a panel edit
+   * landing between the re-read and the write is still overwritten.
    */
   async configSet(
     server: string,

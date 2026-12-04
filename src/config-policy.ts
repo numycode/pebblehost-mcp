@@ -232,8 +232,13 @@ function checkScalar(value: unknown, kind: Kind, key: string): void {
 const kindOfValue = (v: unknown): Kind | undefined =>
   typeof v === "boolean" || typeof v === "string" ? (typeof v as Kind) : typeof v === "number" ? (Number.isInteger(v) ? "integer" : "number") : undefined;
 
-/** A scalar as YAML text. Strings stay plain only when that is unambiguous; otherwise single-quoted. */
-function scalarText(value: ConfigScalar, style?: string): string {
+/**
+ * A scalar as YAML text. Strings stay plain only when that is unambiguous; otherwise single-quoted.
+ * A whole number for a decimal setting gets ".0", so the setting stays decimal and its old value
+ * can be set back.
+ */
+function scalarText(value: ConfigScalar, style?: string, kind?: Kind): string {
+  if (typeof value === "number" && kind === "number" && /^-?\d+$/.test(String(value))) return `${value}.0`;
   if (typeof value !== "string") return String(value);
   if (style === "QUOTE_DOUBLE") return JSON.stringify(value);
   const plainSafe =
@@ -299,7 +304,7 @@ export function planConfigChange(policy: ConfigPolicy, raw: string, key: string,
     checkScalar(value, kind, key);
     oldValue = node.value as ConfigScalar;
     [start, end] = node.range!;
-    text = scalarText(value as ConfigScalar, node.type);
+    text = scalarText(value as ConfigScalar, node.type, kind);
   } else if (isSeq(node)) {
     const items = (node as YAMLSeq).items;
     if (!items.every((i) => isScalar(i))) throw new Error(`Refused: ${key} is a list that holds more than plain values.`);
@@ -326,7 +331,7 @@ export function planConfigChange(policy: ConfigPolicy, raw: string, key: string,
     }
     if (node.flow) {
       [start, end] = node.range!;
-      text = `[${(value as ConfigScalar[]).map((v) => scalarText(v, style)).join(", ")}]`;
+      text = `[${(value as ConfigScalar[]).map((v) => scalarText(v, style, kind)).join(", ")}]`;
     } else {
       // A block list: one "- item" line per item at the old items' column, from the first dash to the
       // end of the last item's value. Anything else (items sharing a line, nested dashes) is refused.
@@ -342,7 +347,7 @@ export function planConfigChange(policy: ConfigPolicy, raw: string, key: string,
       start = lineStart;
       end = (items.at(-1) as Scalar).range![1];
       text = value.length
-        ? (value as ConfigScalar[]).map((v) => `${indent}- ${scalarText(v, style)}`).join(eol)
+        ? (value as ConfigScalar[]).map((v) => `${indent}- ${scalarText(v, style, kind)}`).join(eol)
         : `${indent}  []`;
     }
   } else {

@@ -135,7 +135,7 @@ Each change runs in this order, stopping at the first failure:
 3. Read the config again, and refuse if it changed since step 1.
 4. Write the new text, read it back, and check that it parses and holds the new value; if the write or the check fails, the error names the snapshot.
 
-Calls on the same server and config run one at a time, so parallel `config_set` calls never overwrite each other's changes.
+Within one MCP server process, calls on the same server and config run one at a time, so parallel `config_set` calls from it don't overwrite each other's changes. That lock doesn't cover another MCP process (such as a stdio and an HTTP instance at once) or an edit in the panel: step 3 catches a change made before its re-read, but one that lands between that re-read and the write in step 4 is overwritten. The snapshot from step 2 still holds the file as `config_set` read it.
 
 Snapshots hold the real secret values, so no file tool reads, downloads, edits, writes, moves, deletes, or restores anything in `mcp-config-snapshots/`, and there is no restore tool: the owner can restore a snapshot in the panel if needed. Snapshots are never deleted automatically, so clean the folder up in the panel from time to time.
 

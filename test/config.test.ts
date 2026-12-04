@@ -373,6 +373,25 @@ test("config_get leaves out comments, so a secret written in one never comes bac
   await mcp.close();
 });
 
+test("a whole number set on a decimal setting is written with .0, so the setting stays decimal and undo works", async () => {
+  const decimal = FIXTURE.replace("        maxLoginTry: 5\n", "        maxLoginTry: 2.5\n").replace("        UnrestrictedName: []\n", "        UnrestrictedName: [1.5, 2.5]\n");
+  files.set(AUTHME, decimal);
+  const set = await client.configSet(ID, AUTHME, "Security.captcha.maxLoginTry", 3);
+  assert.equal(set.old_value, 2.5);
+  assert.equal(files.get(AUTHME), decimal.replace("maxLoginTry: 2.5", "maxLoginTry: 3.0"));
+  await client.configSet(ID, AUTHME, "Security.captcha.maxLoginTry", 2.5);
+  assert.equal(files.get(AUTHME), decimal, "undo with the old value restores the file");
+
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [3, 4.5]);
+  assert.equal(files.get(AUTHME), decimal.replace("[1.5, 2.5]", "[3.0, 4.5]"));
+  await client.configSet(ID, AUTHME, "settings.unrestrictions.UnrestrictedName", [1.5, 2.5]);
+  assert.equal(files.get(AUTHME), decimal);
+
+  // Whole-number settings still take and write plain whole numbers.
+  await client.configSet(ID, AUTHME, "settings.restrictions.maxRegPerIp", 3);
+  assert.match(files.get(AUTHME)!, /\n        maxRegPerIp: 3\n/);
+});
+
 test("config_set refuses list rewrites that would drop a comment inside the list", async () => {
   const variants = [
     FIXTURE.replace("        - /log\n", "        # keep me\n        - /log\n"),
