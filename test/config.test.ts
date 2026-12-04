@@ -115,7 +115,7 @@ test("the old secret-key rule misses AuthMe's licenseKey; the config rule catche
   }
 });
 
-test("config_get returns the config with every secret masked, keeps comments, and never returns a raw secret", async () => {
+test("config_get returns the config with every secret masked and never returns a raw secret", async () => {
   const mcp = await connect();
   const whole = out(await mcp.callTool({ name: "config_get", arguments: { path: AUTHME } }));
   for (const secret of FAKE_SECRETS) assert.ok(!whole.includes(secret), secret);
@@ -123,7 +123,7 @@ test("config_get returns the config with every secret masked, keeps comments, an
   for (const key of ["licenseKey", "clientId", "mySQLUsername", "mySQLPassword", "mailAccount", "mailPassword", "mailAddress", "proxySharedSecret", "emailOauth2Token"]) {
     assert.match(whole, new RegExp(`\\n *${key}: "\\[redacted\\]"\\n`), key);
   }
-  assert.match(whole, /# The MaxMind licenseKey used to download the GeoIp database\./, "comments are kept");
+  assert.ok(!whole.includes("# The MaxMind"), "comments are left out");
   assert.match(whole, /serverName: Your Minecraft Server/);
 
   // A section, read case-insensitively by path, comes from the real file name.
@@ -279,6 +279,44 @@ test("the re-parse check refuses new text that changes anything besides the targ
   assert.throws(() => verifyChange(policy, FIXTURE, target.replace("settings:", "settings: ["), key, true), /would not parse cleanly/);
 });
 
+test("config_get leaves out comments, so a secret written in one never comes back", async () => {
+  files.set(AUTHME, FIXTURE.replace("    mySQLPassword: ", "    # mySQLPassword: OLD-TEST-PASSWORD-DO-NOT-USE\n    mySQLPassword: "));
+  const mcp = await connect();
+  for (const key of [undefined, "DataSource"]) {
+    const got = out(await mcp.callTool({ name: "config_get", arguments: key ? { path: AUTHME, key } : { path: AUTHME } }));
+    assert.ok(!got.includes("OLD-TEST-PASSWORD"), String(key));
+    assert.ok(!got.split("\n").slice(1).some((l) => /^\s*#/.test(l)), `no comment lines (${key})`);
+    assert.match(got, /mySQLPassword: "\[redacted\]"/);
+  }
+  await mcp.close();
+});
+
+test("config_set refuses list rewrites that would drop a comment inside the list", async () => {
+  const variants = [
+    FIXTURE.replace("        - /log\n", "        # keep me\n        - /log\n"),
+    FIXTURE.replace("        - /log\n", "        - /log # keep me\n"),
+    FIXTURE.replace("        UnrestrictedName: []\n", "        UnrestrictedName: [a, # keep me\n          b]\n"),
+  ];
+  for (const [i, content] of variants.entries()) {
+    files.set(AUTHME, content);
+    const key = i < 2 ? "settings.restrictions.allowCommands" : "settings.unrestrictions.UnrestrictedName";
+    await assert.rejects(client.configSet(ID, AUTHME, key, ["/login"]), /comment/, String(i));
+    assert.equal(files.get(AUTHME), content);
+  }
+  assert.equal(writes().length, 0);
+});
+
+test("parallel config_set calls run one at a time, so neither change is lost", async () => {
+  const [a, b] = await Promise.all([
+    client.configSet(ID, AUTHME, "settings.sessions.enabled", true),
+    client.configSet(ID, AUTHME, "settings.restrictions.maxRegPerIp", 3),
+  ]);
+  const expected = FIXTURE.replace("        enabled: false\n        # After", "        enabled: true\n        # After").replace("        maxRegPerIp: 1\n", "        maxRegPerIp: 3\n");
+  assert.equal(files.get(AUTHME), expected);
+  assert.notEqual(a.snapshot, b.snapshot, "each call keeps its own snapshot");
+  assert.equal(files.get(a.snapshot), FIXTURE, "the first snapshot still holds the original");
+});
+
 test("config_set refuses when the file changed before the write, and aborts when the snapshot fails", async () => {
   // Someone edits the file after config_set parsed it: the re-read right before the write sees it.
   const edited = FIXTURE.replace("        maxRegPerIp: 1\n", "        maxRegPerIp: 2\n");
@@ -309,6 +347,11 @@ test("config_set refuses when the file changed before the write, and aborts when
   // A write the panel stores differently is reported, pointing at the snapshot.
   onWrite = (file, content) => (file === AUTHME ? content.replace("maxRegPerIp: 1", "maxRegPerIp: 9") : content);
   await assert.rejects(client.configSet(ID, AUTHME, "settings.sessions.enabled", true), /reading it back did not show the expected result. The original is in mcp-config-snapshots\//);
+
+  // The config write itself fails: the error says the file may have changed and names the snapshot.
+  onWrite = undefined;
+  failWrites.push(AUTHME);
+  await assert.rejects(client.configSet(ID, AUTHME, "settings.sessions.enabled", true), /may or may not have been changed.*mcp-config-snapshots\//);
 });
 
 test("snapshots can't be read, downloaded, edited, written, moved, deleted, or restored by the file tools", async () => {

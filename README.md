@@ -111,7 +111,7 @@ Files that control ranks or op can be read but not changed; see [Rank guard](#ra
 
 | Tool | What it does |
 | --- | --- |
-| `config_get` | Parses the config on the MCP server and returns it as YAML, the whole file or the section at a dotted `key`, with every secret value replaced by `[redacted]`. The raw file never leaves the MCP server. |
+| `config_get` | Parses the config on the MCP server and returns it as YAML, the whole file or the section at a dotted `key`, with every secret value replaced by `[redacted]` and comments left out (a comment could hold an old secret). The raw file never leaves the MCP server. |
 | `config_set` | **Destructive.** Changes one existing value at a dotted `key`, such as `settings.sessions.enabled`, to `value` given as JSON. Returns the old and new values, so undo is another `config_set` with the old value. |
 
 Secrets are masked by `config_get` and refused by `config_set` when any key name on the path contains `secret`, `password`, `passwd`, `token`, `apikey`/`api-key`, `private`, `credential`, `license`/`licence`, `clientid`/`client-id`, `username`/`user-name`, `account`, or `mailaddress`/`mail-address`, or ends in `key`; and at these explicit paths, whatever their names: `Protection.geoIpDatabase.licenseKey`, `Protection.geoIpDatabase.clientId`, `DataSource.mySQLUsername`, `DataSource.mySQLPassword`, `Email.mailAccount`, `Email.mailPassword`, `Email.mailAddress`, `Hooks.proxySharedSecret`. Over-matching only hides more; a hidden value that you need changed must be changed in the panel.
@@ -121,6 +121,7 @@ In AuthMe's config, `config_set` can change keys under `settings`, `Protection`,
 - keys that don't exist yet (no new keys) and whole sections (set the values inside one by one);
 - a value of another type than the current one: `true`/`false`, a whole number for a whole number, a number, a string, or a list of strings, numbers, or booleans of one type (a list is replaced whole; maps are never written);
 - strings longer than 500 characters or with line breaks or control characters, and lists longer than 200 items;
+- list changes when a comment sits between or inside the list's items, since rewriting the list would drop it;
 - files with parse errors, duplicate keys, several documents, anchors, aliases, explicit or custom tags, or `<<` merge keys (`config_get` refuses them too).
 
 Configs are parsed as YAML 1.1, as Bukkit's SnakeYAML reads them, so `yes`, `on`, and `off` count as booleans and new strings that look like them are quoted. The change replaces only the bytes of the target value in the file, so comments, indentation, and every other line stay exactly as they were. Before writing, `config_set` re-parses the new text and refuses unless the target holds the new value and every other value, secrets included, is unchanged.
@@ -130,7 +131,9 @@ Each change runs in this order, stopping at the first failure:
 1. Read and parse the config, and check the request.
 2. Write the exact raw original to `mcp-config-snapshots/<path with / replaced by __>.<UTC timestamp>.yml`, such as `mcp-config-snapshots/plugins__AuthMe__config.yml.2026-12-04T12-00-00-000Z.yml`, and read it back to confirm. If that fails, the config is not changed.
 3. Read the config again, and refuse if it changed since step 1.
-4. Write the new text, read it back, and check that it parses and holds the new value; if not, the error names the snapshot.
+4. Write the new text, read it back, and check that it parses and holds the new value; if the write or the check fails, the error names the snapshot.
+
+Calls on the same server and config run one at a time, so parallel `config_set` calls never overwrite each other's changes.
 
 Snapshots hold the real secret values, so no file tool reads, downloads, edits, writes, moves, deletes, or restores anything in `mcp-config-snapshots/`, and there is no restore tool: the owner can restore a snapshot in the panel if needed. Snapshots are never deleted automatically, so clean the folder up in the panel from time to time.
 

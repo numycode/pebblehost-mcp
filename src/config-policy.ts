@@ -2,7 +2,7 @@
 // are reachable. Values are read and changed through the parsed YAML document, secrets are masked
 // server-side, and a change replaces only the target value's own bytes in the file, so every other
 // byte (comments, indentation, quoting, trailing spaces) stays as it was.
-import { isAlias, isMap, isNode, isScalar, isSeq, parseDocument, Scalar, stringify, type Document, type Node, type YAMLMap, type YAMLSeq } from "yaml";
+import { isAlias, isMap, isNode, isScalar, isSeq, parseDocument, Scalar, stringify, visit, type Document, type Node, type YAMLMap, type YAMLSeq } from "yaml";
 import { isConfigSecretKey, normalizedSegments, REDACTED, SNAPSHOT_DIR } from "./guard.js";
 
 export interface ConfigPolicy {
@@ -149,13 +149,24 @@ function maskSecrets(policy: ConfigPolicy, node: unknown, at: string[]): void {
   }
 }
 
-/** The config as YAML (the whole file or the subtree at key), with every secret value masked. */
+/**
+ * The config as YAML (the whole file or the subtree at key), with every secret value masked.
+ * Comments are left out: one could hold an old or commented-out secret that no key rule sees.
+ */
 export function maskedConfig(policy: ConfigPolicy, raw: string, key?: string): string {
   const doc = parseConfig(raw, policy.path);
   const segments = key === undefined ? [] : parseKey(key);
   if (segments.length && !findPair(doc, segments)) throw new Error(`No key ${key} in ${policy.path}.`);
   const masked = doc.clone() as Document.Parsed;
   maskSecrets(policy, masked.contents, []);
+  masked.commentBefore = null;
+  masked.comment = null;
+  visit(masked, {
+    Node(_, node) {
+      node.commentBefore = null;
+      node.comment = null;
+    },
+  });
   if (!segments.length) return masked.toString({ lineWidth: 0 });
   const value = findPair(masked, segments)!.value;
   return stringify(value, { lineWidth: 0 });
@@ -275,6 +286,16 @@ export function planConfigChange(policy: ConfigPolicy, raw: string, key: string,
     oldValue = (items as Scalar[]).map((i) => i.value as ConfigScalar);
     const styles = (items as Scalar[]).map((i) => i.type);
     const style = styles.length && styles.every((s) => s === styles[0]) ? styles[0] : undefined;
+    // The rewrite replaces everything between the items, so only whitespace (and the dashes or
+    // commas that separate items) may be there; a comment would be lost.
+    const gaps: string[] = [];
+    for (let i = 1; i < items.length; i++) gaps.push(raw.slice((items[i - 1] as Scalar).range![1], (items[i] as Scalar).range![0]));
+    if (node.flow && items.length) {
+      gaps.push(raw.slice(node.range![0] + 1, (items[0] as Scalar).range![0]), raw.slice((items.at(-1) as Scalar).range![1], node.range![1] - 1));
+    }
+    if (gaps.some((g) => !(node.flow ? /^[\s,]*$/ : /^ *\r?\n *- +$/).test(g))) {
+      throw new Error(`Refused: ${key} has a comment or a layout inside the list that rewriting it would lose.`);
+    }
     if (node.flow) {
       [start, end] = node.range!;
       text = `[${(value as ConfigScalar[]).map((v) => scalarText(v, style)).join(", ")}]`;
