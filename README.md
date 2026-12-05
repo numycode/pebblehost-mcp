@@ -66,7 +66,7 @@ Claude can never assign ranks or op:
 - Inside `plugins/`, only config files (`.yml .yaml .json .properties .conf .toml`) can be written, moved in, or restored, and the `plugins` folder itself can't be replaced.
 - `upload_file_from_url` always needs a `filename`, so the download can't name itself.
 - No file tool changes the `old-jars` folder itself or anything in `old-jars/plugins/` (no writing, editing, moving in or out, deleting, restoring, creating folders, uploading, downloading into, or compressing); only `plugin_update` writes into `old-jars/plugins/` (see [Plugin updater](#plugin-updater)). The one other exception is `move_file`'s server-jar archiving: it can still move a root `paper-*.jar` directly into `old-jars/` (creating that folder if missing). `list_files`, `read_file`, and `get_file_download_link` still work there. This applies whether or not the updater is on, so an archived jar always stays where it was put; with it off, the owner removes or moves anything there in the panel.
-- Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/` or a protected folder). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.
+- Plugin jars and archives need `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true` (off by default). It allows `NAME.jar` directly in `plugins/` through `upload_file_from_url` and `upload_local_file`, and turns on `compress_files` (which can only make archives, and not in `plugins/`, a protected folder, the `old-jars` folder itself, or `old-jars/plugins/`). A plugin jar runs arbitrary code, which could grant ranks, so leave it off unless you need it.
 - Still possible, so watch for it: `restore_backup` brings back older `ops.json` and LuckPerms data; LuckPerms data in an external database is out of the file tools' reach anyway.
 
 ### Secrets
@@ -100,7 +100,7 @@ Only when `VPS_SSH_HOST` is set (see [Velocity VPS tools](#velocity-vps-tools)).
 | `move_file` | Renames or moves a file or folder. |
 | `delete_files` | **Destructive.** Moves files to PebbleHost's trash (restorable for 24 hours), or deletes permanently with `permanent`. |
 | `restore_files` | Restores files deleted to the trash. |
-| `compress_files` | **Destructive.** Only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. Zips files or folders from one folder into an archive in that folder, not in `plugins/`. |
+| `compress_files` | **Destructive.** Only with `PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES`. Zips files or folders from one folder into an archive in that folder, not in `plugins/`, the `old-jars` folder itself, or `old-jars/plugins/`. |
 
 `delete_files` and `restore_files` are left out with `PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS`.
 
@@ -157,12 +157,14 @@ Only with `PEBBLEHOST_ENABLE_PLUGIN_UPDATER=true`; without it neither tool is re
 
 **Candidates.** A build is offered only when it is:
 
-- a release: not alpha, beta, snapshot, pre-release, or draft (by channel, and by names containing `alpha`, `beta`, `snapshot`, `pre`, or `rc`);
+- a release: not alpha, beta, snapshot, pre-release, or draft (by channel, and by names containing `alpha`, `beta`, `snapshot`, `pre`, `preview`, `rc`, `dev`, or `nightly`);
 - for Paper, Bukkit, Spigot, or Purpur (Modrinth loaders; Hangar's PAPER platform);
 - declared for the server's Minecraft version: Modrinth `game_versions`, or Hangar's PAPER platform dependencies. GitHub releases declare none, so their compatibility is reported as unverified;
 - at least `PEBBLEHOST_PLUGIN_MIN_AGE_HOURS` (default 72) hours old;
 - newer than the installed version, comparing the leading numeric parts (`v5.5.71-bukkit` is 5.5.71);
 - downloadable from an allowed host with a published hash.
+
+Hangar is asked only for its Release channel.
 
 The Minecraft version comes from the live server at run time: the `version` command's line whose message starts with `This server is running ...` (`(MC: x.y.z)` or `Implementing API version x.y.z-R0.1-SNAPSHOT` on older Paper, `Implementing API version 26.2.build.135-stable` on Paper 26.x), Paper's `version_history.json` (in the root on older Paper, in `.paper/` on newer), and the server's own `Starting minecraft server version x.y.z` line in the current `logs/latest.log`. Plugin log lines are never used. If no source gives a version, or any two disagree (including two different startup lines in one log), both tools refuse.
 
@@ -179,14 +181,16 @@ Updates on one server run one at a time. Nothing is ever deleted.
 
 **Restart and rollback.** With `restart: false`, the new jars stay staged and load at the next restart; the result says so. The server is also not restarted when any jar may be missing from `plugins/` (a move back that failed or could not be confirmed; its result has `needs_owner`), or when any registry jar is missing from `plugins/` while an archived copy of it is in `old-jars/plugins/` (read from the server, so an unfinished update from an earlier call blocks later restarts too), or while any recovery marker `old-jars/plugins/<jar>.needs-owner.<timestamp>` exists. The updater writes one whenever a result has `needs_owner` (such as a bad upload that couldn't leave `plugins/`); it says what happened and where the old jar is, and it blocks restarts from every MCP process until the owner puts `plugins/` right and deletes it in the panel. If writing the marker fails, the result says so and this MCP process still blocks restarts until the archived old jar is no longer in `old-jars/plugins/`. Markers are the only non-jar files the updater writes, only in `old-jars/plugins/` and only with that exact name (a registry jar, `.needs-owner.`, and a timestamp; other files there never block restarts); when `logs/latest.log` can't be read first (a new boot couldn't be told from the last one), or when `list` doesn't show exactly 0 players online. The log is read before `list`, so nothing but the restart request itself comes between the player check and the restart. Otherwise the server restarts and the updater waits up to 5 minutes for a `Done (...)!` line written after that, then checks the log for each plugin's `Enabling <name> v<new version>` line (the version compared whole, so `v5.5.70` never counts as 5.5.7) and for load or enable failures: a plugin fails when its enable line is missing, its last enable or disable line before `Done` is a `Disabling` line (it disabled itself during startup), Paper logs `Could not load` or `Error occurred while enabling/loading` for it, or it logs its own `ERROR`/`SEVERE` before enabling. Its errors after it enabled (such as a background task) are reported in `load_result` but don't roll it back. For each plugin that failed, the new jar moves to `old-jars/plugins/<jar>.failed.<timestamp>` and the archived old jar back to `plugins/`. The server then restarts once more only if every failed plugin was moved back and the same checks pass again; after that boot, both the old versions and the updates kept from the first boot are checked again (an update that fails then is reported, not rolled back, since that would need a third restart). If a restart request fails, or the server doesn't finish starting within 5 minutes, nothing more is rolled back, the per-jar results are still returned, and their load is reported as unknown or unconfirmed.
 
-**Known limits.** Two cases are not covered, because closing them would need a lock or marker on the server that the updater later deletes, and it never deletes anything:
+**Known limits.** The first two cases are not covered because closing them would need a lock or marker on the server that the updater later deletes, and it never deletes anything:
 
 - **Several MCP processes at once** (such as a stdio and an HTTP instance acting on the same server): updates run one at a time only within one process. Another process can write a recovery marker after this one checked for markers and before it sends the restart. Run the updater from one process at a time.
 - **A recovery marker that couldn't be written, or a process stopped before writing it**: the result says when writing failed, and that process still blocks restarts, but a new process doesn't know. A jar actually missing from `plugins/` still blocks restarts from any process; a bad jar left in `plugins/` under the right name doesn't. Act on any `needs_owner` result before the next restart.
+- **Large logs**: the updater reads `logs/latest.log` through the panel's file contents endpoint. If the panel refuses a file that large (stock Pterodactyl's limit is 4 MB), `restart: true` is refused, and the new jars load at the next restart.
+- **Uninstalling an updated plugin**: if a registry plugin that was updated before is later removed from `plugins/`, its archive in `old-jars/plugins/` looks like an unfinished update and blocks the updater's restarts. Delete or move that archive in the panel when uninstalling it.
 
 Each result has the old and new version, source, hash checked, upload check, archive path, and load result.
 
-No file tool can change anything in `old-jars/plugins/`: writing, editing, moving into or out of, deleting, restoring, creating folders, uploading, downloading into, and compressing are all refused there, and the `old-jars` folder itself can't be moved or deleted. Listing, reading, and download links still work. These guards apply whether or not `PEBBLEHOST_ENABLE_PLUGIN_UPDATER` is set. Archived jars can be moved back by the owner in the panel. The archive folder is never cleaned up automatically.
+No file tool can change anything in `old-jars/plugins/`: writing, editing, moving into or out of, deleting, restoring, creating folders, uploading, downloading into, and compressing are all refused there; the `old-jars` folder itself can't be moved or deleted, and archives can't be created directly in it. Listing, reading, and download links still work. These guards apply whether or not `PEBBLEHOST_ENABLE_PLUGIN_UPDATER` is set. Archived jars can be moved back by the owner in the panel. The archive folder is never cleaned up automatically.
 
 ### Backups
 

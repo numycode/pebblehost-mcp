@@ -46,6 +46,8 @@ let uploadMode = "ok" as "ok" | "fail" | "corrupt";
 const failUploads = new Set<string>();
 let renameFails: ((from: string) => boolean) | undefined;
 let renameErrorsAfter: ((from: string) => boolean) | undefined;
+// Renames from a matching path report success without moving, as Wings does for a missing source.
+let renameNoop: ((from: string) => boolean) | undefined;
 let powerFails = false;
 const norm = (p: string) => p.replace(/^\/+|\/+$/g, "");
 const parentOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
@@ -130,6 +132,7 @@ const http = createServer(async (req, res) => {
     if (rest === "files/create-folder") dirs.add([norm(calls.at(-1)!.body.root), calls.at(-1)!.body.name].filter(Boolean).join("/"));
     if (rest === "files/rename") {
       for (const { from, to } of calls.at(-1)!.body.files) {
+        if (renameNoop?.(from)) continue;
         if (renameFails?.(from)) return json(500, { errors: [{ code: "RenameFailed", status: "500", detail: "rename failed" }] });
         // Like Wings: a rename never replaces an existing file.
         if (binFiles.has(to)) return json(400, { errors: [{ code: "FileExists", status: "400", detail: "exists" }] });
@@ -884,6 +887,7 @@ function resetServer(installed: Record<string, Buffer> = {}) {
   client.pluginRecoveriesFor("5f1680e2").clear();
   renameFails = undefined;
   renameErrorsAfter = undefined;
+  renameNoop = undefined;
   powerFails = false;
   running = true;
   silent = false;
@@ -1211,7 +1215,7 @@ test("after a restart, a plugin that fails to enable is rolled back and the serv
   resetServer({ "LuckPerms.jar": LP_OLD, "ViaBackwards.jar": VB_OLD, "ViaVersion.jar": pluginJar("ViaVersion", "5.12.3") });
   const vbUrl = "https://hangarcdn.papermc.io/plugins/ViaVersion/ViaBackwards/versions/5.12.3/PAPER/ViaBackwards-5.12.3.jar";
   const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], {
-    "https://hangar.papermc.io/api/v1/projects/ViaVersion/ViaBackwards/versions?limit=25&offset=0&platform=PAPER": jsonOf({
+    "https://hangar.papermc.io/api/v1/projects/ViaVersion/ViaBackwards/versions?limit=25&offset=0&platform=PAPER&channel=Release": jsonOf({
       result: [
         { name: "5.12.4-SNAPSHOT", createdAt: OLD, channel: { name: "Snapshot" }, downloads: {}, platformDependencies: { PAPER: [MC] } },
         { name: "5.12.3", createdAt: OLD, channel: { name: "Release" }, downloads: { PAPER: { fileInfo: { name: "ViaBackwards-5.12.3.jar", sha256Hash: sha("sha256", VB_NEW) }, downloadUrl: vbUrl } }, platformDependencies: { PAPER: [MC] } },
@@ -1637,4 +1641,44 @@ test("only a plugin's own lifecycle lines count, and errors after its first enab
   resetServer({ "LuckPerms.jar": LP_OLD });
   onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LP] Enabling LuckPerms v5.5.70"));
   assert.equal((await updaterFor(prefixed.fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "enabled");
+});
+
+test("plugin_update checks every move the panel accepts, and reads only the server's own list reply", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+
+  // The archive move is accepted but nothing moved: nothing is uploaded over the old jar.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const uploadsBefore = uploads.length;
+  renameNoop = (from) => from === "plugins/LuckPerms.jar";
+  const noop = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(noop.status, "failed");
+  assert.equal(noop.needs_owner, undefined);
+  assert.match(noop.reason!, /accepted moving the old jar .* but plugins\/LuckPerms\.jar is still there .*nothing was uploaded/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+  assert.equal(uploads.length, uploadsBefore, "nothing was uploaded");
+  assert.deepEqual(powers, []);
+
+  // The archive disappeared before the rollback: the accepted move back is not taken as success.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => {
+    files.set("logs/latest.log", boot("[12:01:00 ERROR]: Error occurred while enabling LuckPerms v5.5.70 (Is it up to date?)"));
+    binFiles.delete(`old-jars/plugins/LuckPerms.jar.${STAMP}`);
+  };
+  const gone = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(gone.status, "failed");
+  assert.equal(gone.needs_owner, true);
+  assert.match(gone.reason!, /MOVING THE OLD JAR BACK FAILED \(the panel reported success/);
+  assert.deepEqual(powers, ["restart"], "no rollback restart with the jar missing");
+
+  // A chat line repeating the list reply doesn't count; disagreeing replies mean unknown.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  consoleReplies.set("list", ["[12:00:01 INFO]: <Steve> There are 0 of a max of 20 players online", "[12:00:01 INFO]: There are 1 of a max of 20 players online: Steve"]);
+  const chat = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+  assert.match(chat.restart, /1 player\(s\) online/);
+  assert.deepEqual(powers, []);
+
+  // A fatal-looking chat line after Done doesn't roll the plugin back.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", `${boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70")}[12:05:01 INFO]: <Steve> Error occurred while enabling LuckPerms v\n`);
+  assert.equal((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "enabled");
 });

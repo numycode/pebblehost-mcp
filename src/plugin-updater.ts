@@ -22,10 +22,10 @@ const USER_AGENT = "pebblehost-mcp/0.3.0 (github.com/numycode/pebblehost-mcp)";
 const LOG = "logs/latest.log";
 /** Loaders that run on a Paper server. */
 const PLATFORMS = ["paper", "bukkit", "spigot", "purpur"];
-/** A version name that marks a test build, whatever channel it was published in. */
 /** An archive timestamp, as stamp() writes it. */
 const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
-const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|rc)([^a-z]|$)/i;
+/** A version name that marks a test build, whatever channel it was published in. */
+const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|preview|rc|dev|nightly)([^a-z]|$)/i;
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -483,7 +483,7 @@ export class PluginUpdater {
         platformDependencies?: Record<string, string[]>;
       };
       const { result } = await json<{ result: V[] }>(
-        `https://hangar.papermc.io/api/v1/projects/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.slug)}/versions?limit=25&offset=0&platform=PAPER`,
+        `https://hangar.papermc.io/api/v1/projects/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.slug)}/versions?limit=25&offset=0&platform=PAPER&channel=Release`,
       );
       return result.map((v) => {
         const d = v.downloads?.PAPER;
@@ -631,6 +631,22 @@ export class PluginUpdater {
       if (!where.ok) names.set(entry.jar, new Set());
       return { ...base, status: "failed", reason: where.text, ...(where.ok ? {} : { archive_path: archive, needs_owner: true }) };
     }
+    // A move the panel accepted is checked too: the upload must never land on the old jar, and a
+    // jar that went missing must be flagged before any restart.
+    {
+      const where = await this.locate(server, entry.jar, archive);
+      if (!where || where.inPlugins || !where.inArchive) {
+        const missing = !where || !where.inPlugins;
+        if (missing) names.set(entry.jar, new Set());
+        const seen = !where ? "where the jars are could not be read" : `plugins/${entry.jar} ${where.inPlugins ? "is still there" : "is missing"} and ${archive} ${where.inArchive ? "exists" : "does not exist"}`;
+        return {
+          ...base,
+          status: "failed",
+          reason: `The panel accepted moving the old jar to ${archive}, but ${seen}, so nothing was uploaded.${missing ? ` Ask the owner to check plugins/${entry.jar} before the next restart.` : ""}`,
+          ...(missing ? { archive_path: archive, needs_owner: true } : {}),
+        };
+      }
+    }
     const fail = async (reason: string): Promise<UpdateResult> => {
       const restored = await this.restoreOld(server, entry.jar, archive);
       // The old jar's names stay only when it is confirmed back in plugins/.
@@ -740,31 +756,37 @@ export class PluginUpdater {
     try {
       if ((await this.client.updaterList(server, "plugins")).some((a) => a.name === jar)) {
         failedPath = await this.archivePath(server, jar, true);
+        let error: string | undefined;
         try {
           await this.client.updaterMove(server, `plugins/${jar}`, failedPath);
         } catch (err) {
-          const where = await this.locate(server, jar, failedPath);
-          // Moved anyway: plugins/JAR is free and the new jar is in its .failed archive, so carry on.
-          if (!(where && !where.inPlugins && where.inArchive)) {
-            return { ok: false, text: `MOVING THE NEW JAR OUT OF plugins/ FAILED (${(err as Error).message}), so the old jar was not moved back; it is in ${archive}. ${checkBoth}` };
-          }
+          error = (err as Error).message;
+        }
+        // Checked whether the panel reported success or not: carry on only when plugins/JAR is free
+        // and the new jar is in its .failed archive.
+        const where = await this.locate(server, jar, failedPath);
+        if (!(where && !where.inPlugins && where.inArchive)) {
+          return { ok: false, text: `MOVING THE NEW JAR OUT OF plugins/ FAILED (${error ?? "the panel reported success, but it did not move"}), so the old jar was not moved back; it is in ${archive}. ${checkBoth}` };
         }
       }
     } catch (err) {
       return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it should still be in ${archive}. ${checkBoth}` };
     }
     const done = `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.`;
+    let error: string | undefined;
     try {
       await this.client.updaterMove(server, archive, `plugins/${jar}`);
-      return { ok: true, text: done };
     } catch (err) {
-      const where = await this.locate(server, jar, archive);
-      if (where && where.inPlugins && !where.inArchive) return { ok: true, text: `${done} (The panel reported an error but had moved it.)` };
-      if (where && !where.inPlugins && where.inArchive) {
-        return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.` };
-      }
-      return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}), and where it is now could not be confirmed. ${checkBoth}` };
+      error = (err as Error).message;
     }
+    // Success only when the old jar is confirmed in plugins/ and gone from the archive.
+    const where = await this.locate(server, jar, archive);
+    const failedMsg = error ?? "the panel reported success, but it is not confirmed back in plugins/";
+    if (where && where.inPlugins && !where.inArchive) return { ok: true, text: error ? `${done} (The panel reported an error but had moved it.)` : done };
+    if (where && !where.inPlugins && where.inArchive) {
+      return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${failedMsg}): it is in ${archive}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.` };
+    }
+    return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${failedMsg}), and where it is now could not be confirmed. ${checkBoth}` };
   }
 
   /**
@@ -778,7 +800,9 @@ export class PluginUpdater {
     if (where && !where.inPlugins && where.inArchive) {
       try {
         await this.client.updaterMove(server, archive, `plugins/${jar}`);
-        return { ok: true, text: `${failed} The panel had moved it anyway, so it was moved back to plugins/${jar}; nothing else was changed.` };
+        const back = await this.locate(server, jar, archive);
+        if (back?.inPlugins && !back.inArchive) return { ok: true, text: `${failed} The panel had moved it anyway, so it was moved back to plugins/${jar}; nothing else was changed.` };
+        return { ok: false, text: `${failed} The panel had moved it anyway, and moving it back was accepted but not confirmed; check plugins/${jar} and ${archive}. Ask the owner to put it back in plugins/${jar} in the panel before the next restart.` };
       } catch (err) {
         const again = await this.locate(server, jar, archive);
         if (again?.inPlugins && !again.inArchive) return { ok: true, text: `${failed} The panel had moved it anyway; it was moved back to plugins/${jar} (that move also reported an error, but completed).` };
@@ -855,8 +879,11 @@ export class PluginUpdater {
   private async onlinePlayers(server: string): Promise<number | undefined> {
     try {
       const { lines } = await this.client.runConsoleCommand(server, "list", { waitMs: this.consoleWaitMs ?? 2000, maxLines: 50 });
-      const m = /There are (\d+)(?: of a max of |\/)\d+ players online/i.exec(lines.join("\n"));
-      return m ? Number(m[1]) : undefined;
+      // Only the server's own reply counts (the message right after its log prefix), never a chat
+      // line repeating it; replies that disagree mean the count is unknown.
+      const reply = new RegExp(`${SERVER_PREFIX}There are (\\d+)(?: of a max of |\\/)\\d+ players online`, "i");
+      const counts = new Set(lines.map((l) => reply.exec(cleanConsoleLine(l))?.[1]).filter((c): c is string => c !== undefined));
+      return counts.size === 1 ? Number([...counts][0]) : undefined;
     } catch {
       return undefined;
     }
@@ -955,10 +982,13 @@ export class PluginUpdater {
     // The final state comes from the last lifecycle line; the error boundary from the first enable.
     const enabledNow = last?.kind === "Enabling" && last.version === version;
     // Paper names the plugin then " v<version>", so "Multiverse-Core-Addon v1" never counts as Multiverse-Core.
-    const fatal = new RegExp(`Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)} v`);
+    // Paper's own messages only (right after the log prefix), and only during the boot, so a chat
+    // line repeating one, or anything after Done, never counts.
+    const fatalRe = new RegExp(`${SERVER_PREFIX}(?:Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)} v)`);
+    const fatal = { test: (l: string) => fatalRe.test(cleanConsoleLine(l)) };
     const own = (l: string) => l.includes(`[${tag}]`) || l.includes(jar);
     const isError = (l: string) => /\b(ERROR|SEVERE)\b/.test(l);
-    const failures = lines.filter((l, i) => fatal.test(l) || (own(l) && isError(l) && (firstEnabledAt < 0 || i < firstEnabledAt))).slice(0, 5).map(redactSecrets);
+    const failures = lines.filter((l, i) => (i < bootEnd && fatal.test(l)) || (own(l) && isError(l) && (firstEnabledAt < 0 || i < firstEnabledAt))).slice(0, 5).map(redactSecrets);
     const later = firstEnabledAt < 0 ? [] : lines.slice(firstEnabledAt + 1).filter((l) => own(l) && isError(l) && !fatal.test(l)).slice(0, 3).map(redactSecrets);
     if (enabledNow && !failures.length) {
       const note = later.length ? `; errors after enabling, not rolled back: ${later.join(" | ")}` : "";
