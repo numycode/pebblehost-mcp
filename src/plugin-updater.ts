@@ -293,6 +293,8 @@ export interface UpdateResult {
   skipped?: string[];
   /** The jar may be out of place in plugins/; no automatic restart happens until the owner checks. */
   needs_owner?: boolean;
+  /** The marker file that keeps restarts blocked until the owner deletes it. */
+  recovery_marker?: string;
 }
 
 export class PluginUpdater {
@@ -555,7 +557,11 @@ export class PluginUpdater {
     }
     // Remembered for later calls: their restarts stay blocked until the owner deals with these.
     const pending = this.client.pluginRecoveriesFor(server);
-    for (const r of results) if (r.needs_owner && r.archive_path) pending.set(r.jar, r.archive_path);
+    for (const r of results) {
+      if (!r.needs_owner) continue;
+      if (r.archive_path) pending.set(r.jar, r.archive_path);
+      await this.writeMarker(server, r);
+    }
     return { minecraft_version: mc, restart: restartNote, results };
   }
 
@@ -793,6 +799,35 @@ export class PluginUpdater {
     );
   }
 
+  /**
+   * Leaves old-jars/plugins/JAR.needs-owner.TIMESTAMP on the server, so restarts stay blocked in
+   * every MCP process until the owner deletes it. If writing it fails, the result says so.
+   */
+  private async writeMarker(server: string, r: UpdateResult): Promise<void> {
+    const path = `${PLUGIN_ARCHIVE_DIR}/${r.jar}.needs-owner.${this.stamp()}`;
+    const content = [
+      `plugin_update could not finish recovering ${r.jar} (${r.plugin}).`,
+      `Old jar archive: ${r.archive_path ?? "unknown"}`,
+      `What happened: ${r.reason ?? r.load_result ?? "see the plugin_update result"}`,
+      `Put plugins/${r.jar} right in the panel, then delete this file. plugin_update won't restart the server while it exists.`,
+      "",
+    ].join("\n");
+    try {
+      await this.client.updaterWriteMarker(server, path, content);
+      r.recovery_marker = path;
+    } catch (err) {
+      r.reason = `${r.reason ?? ""} Writing the recovery marker ${path} failed (${(err as Error).message}), so only this MCP process remembers to block restarts.`.trim();
+    }
+  }
+
+  /** Recovery markers (JAR.needs-owner.TIMESTAMP) in old-jars/plugins/. Throws when listing fails. */
+  private async recoveryMarkers(server: string): Promise<string[]> {
+    const hasDir = (list: FileAttributes[], name: string) => list.some((a) => a.name === name && isDirectory(a));
+    if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
+    if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
+    return (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name).filter((n) => /\.needs-owner\./.test(n));
+  }
+
   /** Whether plugins/JAR and an archive name in old-jars/plugins/ exist, or undefined when that can't be read. */
   private async locate(server: string, jar: string, archive: string): Promise<{ inPlugins: boolean; inArchive: boolean } | undefined> {
     const archiveName = archive.slice(PLUGIN_ARCHIVE_DIR.length + 1);
@@ -821,6 +856,11 @@ export class PluginUpdater {
     // A recovery that needed the owner (such as a bad upload that couldn't leave plugins/) stays a
     // blocker until its archived old jar is no longer in the archive: moved back, or otherwise
     // handled by the owner in the panel.
+    const markers = await this.recoveryMarkers(server).catch(() => undefined);
+    if (markers === undefined) return { refused: `${PLUGIN_ARCHIVE_DIR}/ could not be listed to check for recovery markers` };
+    if (markers.length) {
+      return { refused: `an earlier update needs the owner (${markers.map((m) => `${PLUGIN_ARCHIVE_DIR}/${m}`).join(", ")}); put plugins/ right in the panel and delete the marker to allow restarts again` };
+    }
     const pending = this.client.pluginRecoveriesFor(server);
     for (const [jar, archive] of pending) {
       const where = await this.locate(server, jar, archive);

@@ -322,6 +322,17 @@ export class PebbleHostClient {
     await this.request("POST", this.filesPath(server, "create-folder"), body);
   }
 
+  /**
+   * Writes a plugin_update recovery marker, old-jars/plugins/JAR.needs-owner.TIMESTAMP for a registry
+   * jar. Restarts stay blocked while one exists, in any process; the owner deletes it in the panel.
+   */
+  async updaterWriteMarker(server: string, path: string, content: string): Promise<void> {
+    const prefix = `${PLUGIN_ARCHIVE_DIR}/`;
+    const m = path.startsWith(prefix) ? /^(.+)\.needs-owner\.(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)$/.exec(path.slice(prefix.length)) : null;
+    if (!m || !findPluginSource(m[1])) throw new Error(`Refused: the updater only writes recovery markers for registry jars in ${prefix}, not ${path}.`);
+    await this.writeText(server, path, content);
+  }
+
   /** Uploads a registry jar into plugins/ under its registry file name. */
   async updaterUploadJar(server: string, jar: string, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     if (!findPluginSource(jar)) throw new Error(`Refused: ${jar} is not in the plugin source registry.`);

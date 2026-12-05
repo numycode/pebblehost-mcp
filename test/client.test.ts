@@ -95,7 +95,10 @@ const http = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/client/servers/5f1680e2/files/write" && req.method === "POST") {
     writes.push({ contentType: req.headers["content-type"] ?? "" });
-    files.set(url.searchParams.get("file") ?? "", await body(req));
+    const written = url.searchParams.get("file") ?? "";
+    files.set(written, await body(req));
+    // Recovery markers are listed like the jars next to them.
+    if (written.startsWith("old-jars/plugins/")) binFiles.set(written, Buffer.from(files.get(written)!));
     return json(204);
   }
   const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
@@ -945,6 +948,9 @@ test("the updater only touches registry jars, and no file tool can write into ol
   await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", "old-jars/plugins/LuckPerms.jar"), /Refused/);
   await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", `plugins/disabled/LuckPerms.jar.${STAMP}`), /Refused/);
   await assert.rejects(client.updaterUploadJar("5f1680e2", "Evil.jar", new Uint8Array(1)), /not in the plugin source registry/);
+  for (const p of [`old-jars/plugins/Evil.jar.needs-owner.${STAMP}`, `old-jars/plugins/LuckPerms.jar.needs-owner.x`, `plugins/LuckPerms.jar.needs-owner.${STAMP}`, "ops.json"]) {
+    await assert.rejects(client.updaterWriteMarker("5f1680e2", p, "x"), /only writes recovery markers/, p);
+  }
   await assert.rejects(client.updaterDownload("5f1680e2", "ops.json", 10), /Refused/);
   await assert.rejects(client.updaterReadText("5f1680e2", "ops.json" as "logs/latest.log"), /Refused/);
   assert.equal(calls.length, 0);
@@ -1448,8 +1454,10 @@ test("a jar left out of plugins/ by an earlier call blocks later restarts and de
   assert.match(batch[1].reason!, /requires Multiverse-Core, which is not installed/);
 
   // A later call for another plugin still won't restart while the earlier jar is only in the archive,
-  // even without this process's record of it (as after an MCP restart): the server itself shows it.
+  // even without this process's record of it (as after an MCP restart) or a marker (as if writing it
+  // had failed): the missing jar on the server itself shows it.
   client.pluginRecoveriesFor("5f1680e2").clear();
+  for (const p of [...binFiles.keys()]) if (p.includes(".needs-owner.")) binFiles.delete(p);
   renameFails = undefined;
   failUploads.clear();
   binFiles.set("plugins/LuckPerms.jar", LP_OLD);
@@ -1510,17 +1518,36 @@ test("a bad upload that can't leave plugins/ blocks later restarts until its arc
   const archive = first.archive_path!;
   assert.ok(binFiles.has("plugins/LuckPerms.jar") && binFiles.has(archive), "the bad jar is in plugins/ and the old one archived");
 
-  // A later call (another updater, as another session would have) stages another plugin but won't restart.
+  const marker = first.recovery_marker!;
+  assert.match(marker, /^old-jars\/plugins\/LuckPerms\.jar\.needs-owner\./);
+  assert.match(files.get(marker)!, /could not finish recovering LuckPerms\.jar.*\n.*Old jar archive: old-jars\/plugins\/LuckPerms\.jar\./);
+
+  // Another session in this process won't restart.
   uploadMode = "ok";
   renameFails = undefined;
   const later = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
   assert.equal(later.results[0].status, "staged");
-  assert.match(later.restart, /an earlier update of LuckPerms\.jar needs the owner/);
+  assert.match(later.restart, /an earlier update needs the owner \(old-jars\/plugins\/LuckPerms\.jar\.needs-owner\./);
   assert.deepEqual(powers, []);
 
-  // Once the owner has put the old jar back (the archive is gone), restarts are allowed again.
+  // Nor does a fresh client (a new MCP process with no memory of it): the marker on the server blocks it.
+  const fresh = new PebbleHostClient({ apiKey: KEY, panelUrl, serverId: "5f1680e2", allowAllServers: false });
+  binFiles.set(`plugins/${MV_JAR}`, MV_OLD);
+  for (const p of [...binFiles.keys()]) if (p.startsWith(`old-jars/plugins/${MV_JAR}.`)) binFiles.delete(p);
+  const freshTry = await updaterFor(fetch, fresh).update("5f1680e2", [MV_JAR], true);
+  assert.match(freshTry.restart, /needs the owner \(old-jars\/plugins\/LuckPerms\.jar\.needs-owner\./);
+  assert.deepEqual(powers, []);
+
+  // The marker alone keeps blocking even after the jars are put right; deleting it allows restarts.
   binFiles.set("plugins/LuckPerms.jar", binFiles.get(archive)!);
   binFiles.delete(archive);
+  binFiles.set(`plugins/${MV_JAR}`, MV_OLD);
+  for (const p of [...binFiles.keys()]) if (p.startsWith(`old-jars/plugins/${MV_JAR}.`)) binFiles.delete(p);
+  assert.match((await updaterFor(fetch, fresh).update("5f1680e2", [MV_JAR], true)).restart, /needs the owner/);
+  binFiles.delete(marker);
+  assert.deepEqual(powers, []);
+
+  // Once the owner has put the old jar back and deleted the marker, restarts are allowed again.
   binFiles.set(`plugins/${MV_JAR}`, MV_OLD);
   // Each test updater uses the same clock, so clear the earlier Multiverse archive's name.
   for (const p of [...binFiles.keys()]) if (p.startsWith(`old-jars/plugins/${MV_JAR}.`)) binFiles.delete(p);
