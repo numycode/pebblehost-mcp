@@ -1736,6 +1736,7 @@ test("entryKind confirms a file or folder only from fields that say so, and any 
     [{ ...file, is_file: null }, "file mode with is_file null"],
     [{ is_file: "true", is_symlink: false }, "is_file \"true\" without a mode"],
     [{ mode: "420", is_file: true, is_symlink: false }, "is_symlink false with a garbage mode"],
+    [{ mode: null, is_file: true, is_symlink: false }, "is_symlink false with a null mode"],
     [{ is_file: true }, "is_file alone"],
     [{ is_symlink: false }, "is_symlink false without a type"],
   ];
