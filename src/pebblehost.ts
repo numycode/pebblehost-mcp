@@ -980,6 +980,7 @@ export function entryKind(a: FileAttributes): "file" | "directory" | "symlink" |
   if (mode !== undefined && ((mode & MODE_SYMLINK) >>> 0) !== 0) return "symlink";
   if (mimes.some((m) => typeof m !== "string")) return undefined;
   if (a.is_symlink !== undefined && a.is_symlink !== false) return undefined;
+  if (a.is_file !== undefined && typeof a.is_file !== "boolean") return undefined;
   const inode = mimes.some((m) => (m as string).startsWith("inode/"));
   const dirMime = mimes.length > 0 && mimes.every((m) => m === "inode/directory");
   if (a.mode !== undefined && a.mode !== null) {
