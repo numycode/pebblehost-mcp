@@ -793,8 +793,9 @@ export class PluginUpdater {
     if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
     if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
     const archived = (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name);
-    // Only a regular, non-symlink file counts as installed; a folder of that name does not.
-    const installed = new Set((await this.client.updaterList(server, "plugins")).filter((a) => !isDirectory(a) && a.is_symlink === false).map((a) => a.name));
+    // Fails closed: only an entry the panel confirms is a file (is_file true) and not a symlink
+    // counts as installed; a folder, or an entry without those fields, does not.
+    const installed = new Set((await this.client.updaterList(server, "plugins")).filter((a) => a.is_file === true && !isDirectory(a) && a.is_symlink === false).map((a) => a.name));
     return PLUGIN_SOURCES.map((e) => e.jar).filter(
       (jar) => !installed.has(jar) && archived.some((n) => n.startsWith(`${jar}.`) && STAMP.test(n.slice(jar.length + 1))),
     );

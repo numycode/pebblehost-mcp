@@ -1589,6 +1589,15 @@ test("enable checks use the full plugin name and its last lifecycle line, and on
   assert.match(folder.restart, /plugins\/LuckPerms\.jar is missing while an archived copy is in old-jars\/plugins\//);
   assert.deepEqual(powers, []);
 
+  // So does a jar whose file type the panel doesn't confirm.
+  resetServer({ [MV_JAR]: MV_OLD, "LuckPerms.jar": LP_OLD });
+  dirs.add("old-jars").add("old-jars/plugins");
+  binFiles.set(oldArchive, LP_OLD);
+  attrOverride.set("plugins/LuckPerms.jar", { is_file: undefined });
+  const unconfirmed = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
+  assert.match(unconfirmed.restart, /plugins\/LuckPerms\.jar is missing while an archived copy is in old-jars\/plugins\//);
+  assert.deepEqual(powers, []);
+
   // A real jar clears that, and a file that only looks like a marker never blocks.
   resetServer({ [MV_JAR]: MV_OLD, "LuckPerms.jar": LP_OLD });
   dirs.add("old-jars").add("old-jars/plugins");
