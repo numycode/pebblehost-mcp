@@ -4,6 +4,7 @@ import { registerBackupTools } from "./tools/backups.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerFileTools } from "./tools/files.js";
 import { registerLuckPermsTools } from "./tools/luckperms.js";
+import { registerPluginUpdaterTools } from "./tools/plugins.js";
 import { registerScheduleTools } from "./tools/schedules.js";
 import { registerServerTools } from "./tools/server.js";
 import { registerSettingsTools } from "./tools/settings.js";
@@ -29,6 +30,8 @@ export function createMcpServer(client: PebbleHostClient, { localFiles = true, v
   registerSettingsTools(context);
   registerScheduleTools(context);
   registerLuckPermsTools(context);
+  // Only with PEBBLEHOST_ENABLE_PLUGIN_UPDATER.
+  if (client.pluginUpdaterEnabled) registerPluginUpdaterTools(context);
   if (vps) registerVpsTools(context, vps);
   return context.server;
 }
