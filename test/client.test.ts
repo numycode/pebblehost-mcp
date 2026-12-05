@@ -948,9 +948,11 @@ test("the updater only touches registry jars, and no file tool can write into ol
   await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", "old-jars/plugins/LuckPerms.jar"), /Refused/);
   await assert.rejects(client.updaterMove("5f1680e2", "plugins/LuckPerms.jar", `plugins/disabled/LuckPerms.jar.${STAMP}`), /Refused/);
   await assert.rejects(client.updaterUploadJar("5f1680e2", "Evil.jar", new Uint8Array(1)), /not in the plugin source registry/);
+  const writesBefore = writes.length;
   for (const p of [`old-jars/plugins/Evil.jar.needs-owner.${STAMP}`, `old-jars/plugins/LuckPerms.jar.needs-owner.x`, `plugins/LuckPerms.jar.needs-owner.${STAMP}`, "ops.json"]) {
     await assert.rejects(client.updaterWriteMarker("5f1680e2", p, "x"), /only writes recovery markers/, p);
   }
+  assert.equal(writes.length, writesBefore, "refused markers never reach the panel");
   await assert.rejects(client.updaterDownload("5f1680e2", "ops.json", 10), /Refused/);
   await assert.rejects(client.updaterReadText("5f1680e2", "ops.json" as "logs/latest.log"), /Refused/);
   assert.equal(calls.length, 0);
@@ -1555,4 +1557,45 @@ test("a bad upload that can't leave plugins/ blocks later restarts until its arc
   const after = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
   assert.deepEqual(powers, ["restart"]);
   assert.equal(after.results[0].status, "enabled");
+});
+
+test("enable checks use the full plugin name and its last lifecycle line, and only real jars and markers count", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], mvRoutes));
+
+  // Another plugin whose name starts with LuckPerms failing doesn't roll LuckPerms back.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70", "[12:01:01 ERROR]: Error occurred while enabling LuckPerms-Addon v1.0 (Is it up to date?)"));
+  const addon = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(addon.status, "enabled");
+  assert.deepEqual(powers, ["restart"]);
+
+  // A plugin that disables itself after its enable line has failed.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const boots = [
+    boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70", "[12:01:02 INFO]: [LuckPerms] Disabling LuckPerms v5.5.70"),
+    boot("[12:02:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.10"),
+  ];
+  onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
+  const disabled = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(disabled.status, "rolled back");
+  assert.match(disabled.load_result!, /^failed: LuckPerms disabled itself during startup/);
+
+  // A folder named like an archived jar doesn't count as installed, so restarts stay blocked.
+  const oldArchive = "old-jars/plugins/LuckPerms.jar.2026-01-01T00-00-00-000Z";
+  resetServer({ [MV_JAR]: MV_OLD });
+  dirs.add("old-jars").add("old-jars/plugins").add("plugins/LuckPerms.jar");
+  binFiles.set(oldArchive, LP_OLD);
+  const folder = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
+  assert.match(folder.restart, /plugins\/LuckPerms\.jar is missing while an archived copy is in old-jars\/plugins\//);
+  assert.deepEqual(powers, []);
+
+  // A real jar clears that, and a file that only looks like a marker never blocks.
+  resetServer({ [MV_JAR]: MV_OLD, "LuckPerms.jar": LP_OLD });
+  dirs.add("old-jars").add("old-jars/plugins");
+  binFiles.set(oldArchive, LP_OLD);
+  binFiles.set("old-jars/plugins/notes.needs-owner.txt", Buffer.from("owner notes"));
+  onPower = () => files.set("logs/latest.log", boot("[12:06:00 INFO]: [Multiverse-Core] Enabling Multiverse-Core v5.8.2"));
+  const ok = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
+  assert.deepEqual(powers, ["restart"]);
+  assert.equal(ok.results[0].status, "enabled");
 });

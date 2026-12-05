@@ -793,7 +793,8 @@ export class PluginUpdater {
     if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
     if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
     const archived = (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name);
-    const installed = new Set((await this.client.updaterList(server, "plugins")).map((a) => a.name));
+    // Only a regular, non-symlink file counts as installed; a folder of that name does not.
+    const installed = new Set((await this.client.updaterList(server, "plugins")).filter((a) => !isDirectory(a) && a.is_symlink === false).map((a) => a.name));
     return PLUGIN_SOURCES.map((e) => e.jar).filter(
       (jar) => !installed.has(jar) && archived.some((n) => n.startsWith(`${jar}.`) && STAMP.test(n.slice(jar.length + 1))),
     );
@@ -825,7 +826,14 @@ export class PluginUpdater {
     const hasDir = (list: FileAttributes[], name: string) => list.some((a) => a.name === name && isDirectory(a));
     if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
     if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
-    return (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name).filter((n) => /\.needs-owner\./.test(n));
+    // Only the exact name updaterWriteMarker writes: a registry jar, ".needs-owner.", a timestamp.
+    const marker = /^(.+)\.needs-owner\.(.+)$/;
+    return (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR))
+      .map((a) => a.name)
+      .filter((n) => {
+        const m = marker.exec(n);
+        return !!m && !!findPluginSource(m[1]) && STAMP.test(m[2]);
+      });
   }
 
   /** Whether plugins/JAR and an archive name in old-jars/plugins/ exist, or undefined when that can't be read. */
@@ -923,10 +931,22 @@ export class PluginUpdater {
    */
   private loadResult(lines: string[], name: string, version: string, jar: string): { ok: boolean; text: string } {
     const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // The version is compared whole, so "v5.5.70" never counts as 5.5.7.
-    const enable = new RegExp(`Enabling ${esc(name)} v(\\S+)`);
-    const enabledAt = lines.findIndex((l) => enable.exec(l)?.[1] === version);
-    const fatal = new RegExp(`Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)}\\b`);
+    // Only the boot itself (up to its Done line) decides whether the plugin is enabled.
+    const doneAt = lines.findIndex((l) => /Done \([\d.,]+s\)!/.test(l));
+    const boot = doneAt < 0 ? lines : lines.slice(0, doneAt + 1);
+    // The plugin's last enable or disable line wins, so one that disables itself after enabling has
+    // failed, and one re-enabled later counts. The version is compared whole (v5.5.70 is not 5.5.7).
+    const lifecycle = new RegExp(`(Enabling|Disabling) ${esc(name)} v(\\S+)`);
+    let lastAt = -1;
+    let last: RegExpExecArray | null = null;
+    boot.forEach((l, i) => {
+      const m = lifecycle.exec(l);
+      if (m) [lastAt, last] = [i, m];
+    });
+    const lastEvent = last as RegExpExecArray | null;
+    const enabledAt = lastEvent?.[1] === "Enabling" && lastEvent[2] === version ? lastAt : -1;
+    // Paper names the plugin then " v<version>", so "Multiverse-Core-Addon v1" never counts as Multiverse-Core.
+    const fatal = new RegExp(`Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)} v`);
     const own = (l: string) => l.includes(`[${name}]`) || l.includes(jar);
     const isError = (l: string) => /\b(ERROR|SEVERE)\b/.test(l);
     const failures = lines.filter((l, i) => fatal.test(l) || (own(l) && isError(l) && (enabledAt < 0 || i < enabledAt))).slice(0, 5).map(redactSecrets);
@@ -935,7 +955,8 @@ export class PluginUpdater {
       const note = later.length ? `; errors after enabling, not rolled back: ${later.join(" | ")}` : "";
       return { ok: true, text: `enabled v${version}, with no load or enable errors in logs/latest.log${note}` };
     }
-    const missing = enabledAt >= 0 ? [] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
+    const missing =
+      enabledAt >= 0 ? [] : lastEvent?.[1] === "Disabling" ? [`${name} disabled itself during startup ("${lastEvent[0]}")`] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
     return { ok: false, text: `failed: ${[...missing, ...failures].join(" | ")}` };
   }
 
