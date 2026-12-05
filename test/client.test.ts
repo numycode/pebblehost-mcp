@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 import { loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
-import { fetchAllowed, PluginUpdater, SOURCE_HOSTS, versionFromLog, versionFromVersionCommand } from "../src/plugin-updater.js";
+import { fetchAllowed, PluginUpdater, SOURCE_HOSTS, versionFromVersionCommand, versionsFromLog } from "../src/plugin-updater.js";
 import { createMcpServer } from "../src/server.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
@@ -1257,10 +1257,13 @@ test("the Minecraft version is read from Paper 26.x's version line and latest.lo
   assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: This server is running Paper version 1.21.4-232-ver/1.21.4@abc (MC: 1.21.4) (Implementing API version 1.21.4-R0.1-SNAPSHOT)"]), "1.21.4");
   assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: This server is running Paper version git-Paper-1 (Implementing API version 1.20.4-R0.1-SNAPSHOT)"]), "1.20.4");
   assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: [SomePlugin] Hooked into server (MC: 1.8.8)", "[12:00:01 INFO]: Checking version, please wait..."]), undefined);
-  assert.equal(versionFromLog(PAPER_262_LOG), "26.2");
-  assert.equal(versionFromLog("[12:00:00 INFO]: Starting minecraft server version 1.21.4\n"), "1.21.4");
-  assert.equal(versionFromLog("[12:00:00] [Server thread/INFO]: [Evil] Starting minecraft server version 1.8.8\n[12:00:01] [Server thread/INFO]: [Evil] running (MC: 1.8.8)\n"), undefined, "plugin lines don't count");
-  assert.equal(versionFromLog("[12:00:00] [Server thread/INFO]: Starting minecraft server version 26.2\n[13:00:00] [Server thread/INFO]: Starting minecraft server version 26.3\n"), undefined);
+  assert.deepEqual(versionsFromLog(PAPER_262_LOG), ["26.2"]);
+  assert.deepEqual(versionsFromLog("[12:00:00 INFO]: Starting minecraft server version 1.21.4\n"), ["1.21.4"]);
+  assert.deepEqual(versionsFromLog("[12:00:00] [Server thread/INFO]: [Evil] Starting minecraft server version 1.8.8\n[12:00:01] [Server thread/INFO]: [Evil] running (MC: 1.8.8)\n"), [], "plugin lines don't count");
+  assert.deepEqual(versionsFromLog("[12:00:00] [Server thread/INFO]: Starting minecraft server version 26.2\n[13:00:00] [Server thread/INFO]: Starting minecraft server version 26.3\n"), ["26.2", "26.3"]);
+  // A plugin quoting the version line, after its own tag or mid-line, never supplies the version.
+  assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: [Evil] This server is running Paper version 1.8.8-1 (MC: 1.8.8)"]), undefined);
+  assert.equal(versionFromVersionCommand(["[12:00:01 INFO]: <Steve> This server is running Paper version 1.8.8-1 (MC: 1.8.8)"]), undefined);
 
   const mvJar = pluginJar("Multiverse-Core", "5.8.0");
   const { fetch } = sources({ "https://api.modrinth.com/v2/project/3wmN97b8/version": jsonOf([]) });
@@ -1292,6 +1295,10 @@ test("the Minecraft version is read from Paper 26.x's version line and latest.lo
   consoleReplies.set("version", [PAPER_262_VERSION]);
   await assert.rejects(updater.minecraftVersion("5f1680e2"), /unclear \(the version command says 26\.2, \.paper\/version_history\.json says 26\.1\.2\)/);
   files.delete(".paper/version_history.json");
+
+  // Two different startup versions in the log refuse, even when the console names one of them.
+  files.set("logs/latest.log", `${PAPER_262_LOG}[13:00:00] [Server thread/INFO]: Starting minecraft server version 26.3\n`);
+  await assert.rejects(updater.minecraftVersion("5f1680e2"), /unclear \(the version command says 26\.2, logs\/latest\.log says 26\.2, logs\/latest\.log says 26\.3\)/);
 
   // Disagreeing sources refuse, and so does nothing at all.
   files.set("logs/latest.log", PAPER_262_LOG.replace("server version 26.2", "server version 26.1.2"));
@@ -1417,4 +1424,73 @@ test("after the rollback restart, updates kept from the first boot are checked a
   assert.match(slow.results[0].load_result!, /Not confirmed after the rollback restart: the server did not print "Done"/);
   assert.match(slow.results[1].load_result!, /old jar is back, but its load was not confirmed/);
   assert.match(slow.restart, /did not print "Done"/);
+});
+
+test("a jar left out of plugins/ by an earlier call blocks later restarts and dependency checks", async () => {
+  const MVI_OLD = pluginJar("Multiverse-Inventories", "5.3.5", "depend: [Multiverse-Core]\n");
+  const MVI_NEW = pluginJar("Multiverse-Inventories", "5.3.6", "depend: [Multiverse-Core]\n");
+  const MVI_URL = "https://cdn.modrinth.com/data/qvdtDX3s/multiverse-inventories-5.3.6.jar";
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], {
+    ...mvRoutes,
+    "https://api.modrinth.com/v2/project/qvdtDX3s/version": jsonOf([
+      { version_number: "5.3.6", version_type: "release", date_published: OLD, loaders: ["paper"], game_versions: [MC], files: [{ url: MVI_URL, filename: "multiverse-inventories-5.3.6.jar", primary: true, hashes: { sha512: sha("sha512", MVI_NEW) } }] },
+    ]),
+    [MVI_URL]: bytesOf(MVI_NEW),
+  }));
+
+  // Multiverse-Core can't be moved back, so Multiverse-Inventories, which needs it, is refused in the same batch.
+  resetServer({ [MV_JAR]: MV_OLD, "multiverse-inventories-5.3.6.jar": MVI_OLD });
+  failUploads.add(MV_JAR);
+  renameFails = (from) => from.startsWith(`old-jars/plugins/${MV_JAR}.`);
+  const batch = (await updaterFor(fetch).update("5f1680e2", [MV_JAR, "multiverse-inventories-5.3.6.jar"], false)).results;
+  assert.equal(batch[0].needs_owner, true);
+  assert.match(batch[1].reason!, /requires Multiverse-Core, which is not installed/);
+
+  // A later call for another plugin still won't restart while the earlier jar is only in the archive.
+  renameFails = undefined;
+  failUploads.clear();
+  binFiles.set("plugins/LuckPerms.jar", LP_OLD);
+  const later = await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true);
+  assert.equal(later.results[0].status, "staged");
+  assert.match(later.restart, /plugins\/multiverse-core-5\.8\.1\.jar is missing while an archived copy is in old-jars\/plugins\//);
+  assert.deepEqual(powers, []);
+});
+
+test("restoring the old jar finishes when a move reports an error after the panel made it", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  // The bad upload's move to .failed errors after moving (the first move from plugins/ is the archive move).
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  uploadMode = "corrupt";
+  let movesFromPlugins = 0;
+  renameErrorsAfter = (from) => from === "plugins/LuckPerms.jar" && ++movesFromPlugins === 2;
+  const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+  assert.equal(r.needs_owner, undefined);
+  assert.match(r.reason!, /old jar was moved back to plugins\/LuckPerms\.jar, and the new one to old-jars\/plugins\/LuckPerms\.jar\.failed\./);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+
+  // The move back itself errors after moving: confirmed in plugins/, so no owner check is needed.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  failUploads.add("LuckPerms.jar");
+  renameErrorsAfter = (from) => from === `old-jars/plugins/LuckPerms.jar.${STAMP}`;
+  const back = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+  assert.equal(back.needs_owner, undefined);
+  assert.match(back.reason!, /reported an error but had moved it/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+});
+
+test("an error a plugin logs after enabling is reported but does not roll it back", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70", "[12:01:05 ERROR]: [LuckPerms] Sync task failed: timeout"));
+  const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.deepEqual(powers, ["restart"]);
+  assert.equal(r.status, "enabled");
+  assert.match(r.load_result!, /errors after enabling, not rolled back: \[12:01:05 ERROR\]: \[LuckPerms\] Sync task failed/);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+
+  // An own ERROR before the enable line still fails it.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  const boots = [boot("[12:01:00 ERROR]: [LuckPerms] Could not read config", "[12:01:01 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70"), boot("[12:02:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.10")];
+  onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
+  assert.equal((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "rolled back");
 });

@@ -23,6 +23,8 @@ const LOG = "logs/latest.log";
 /** Loaders that run on a Paper server. */
 const PLATFORMS = ["paper", "bukkit", "spigot", "purpur"];
 /** A version name that marks a test build, whatever channel it was published in. */
+/** An archive timestamp, as stamp() writes it. */
+const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
 const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|rc)([^a-z]|$)/i;
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -30,13 +32,20 @@ type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 const MC_TAG = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
 
 /**
- * The Minecraft version from Paper's `version` command output. Only the "This server is running"
- * line counts, so a plugin's log line can't supply it: "(MC: 1.21.4)" on older Paper,
+ * The logger prefix of a server line: bracketed timestamp, thread, and level, then a colon. The
+ * message must start right after it, so a plugin's line (which has a "[Plugin]" tag after the
+ * colon) never matches.
+ */
+const SERVER_PREFIX = String.raw`^(?:\[[^\]]*\]\s*)+:\s*`;
+
+/**
+ * The Minecraft version from Paper's `version` command output. Only a line whose message starts
+ * with "This server is running" counts, so a plugin's line can't supply it: "(MC: 1.21.4)" on older Paper,
  * "Implementing API version 1.21.4-R0.1-SNAPSHOT", or 26.x's "Implementing API version 26.2.build.135-stable".
  */
 export function versionFromVersionCommand(lines: string[]): string | undefined {
   for (const line of lines) {
-    if (!/This server is running \S+ version /.test(line)) continue;
+    if (!new RegExp(`${SERVER_PREFIX}This server is running \\S+ version `).test(cleanConsoleLine(line))) continue;
     const v =
       MC_TAG.exec(line)?.[1] ??
       /Implementing API version (\d+\.\d+(?:\.\d+)?)-R\d/.exec(line)?.[1] ??
@@ -47,17 +56,18 @@ export function versionFromVersionCommand(lines: string[]): string | undefined {
 }
 
 /**
- * The version in the server's own "Starting minecraft server version X" startup line of the current
- * logs/latest.log. The message must follow the logger prefix directly (a plugin's lines carry a
- * "[Plugin]" tag there) and end the line; a log with two different such lines gives nothing.
+ * Every distinct version in the server's own "Starting minecraft server version X" startup lines of
+ * the current logs/latest.log. The message must follow the logger prefix directly and end the line.
+ * More than one version means the log disagrees with itself, which the caller refuses.
  */
-export function versionFromLog(log: string): string | undefined {
+export function versionsFromLog(log: string): string[] {
   const versions = new Set<string>();
+  const startLine = new RegExp(`${SERVER_PREFIX}Starting minecraft server version (\\d+\\.\\d+(?:\\.\\d+)?)\\s*$`);
   for (const raw of log.split("\n")) {
-    const m = /^(?:\[[^\]]*\]\s*)+:?\s*Starting minecraft server version (\d+\.\d+(?:\.\d+)?)\s*$/.exec(cleanConsoleLine(raw));
+    const m = startLine.exec(cleanConsoleLine(raw));
     if (m) versions.add(m[1]);
   }
-  return versions.size === 1 ? [...versions][0] : undefined;
+  return [...versions];
 }
 
 function checkSourceUrl(raw: string, hosts: readonly string[]): URL {
@@ -325,11 +335,11 @@ export class PluginUpdater {
         .catch(() => undefined);
       if (fileVersion) found.push([file, fileVersion]);
     }
-    const logVersion = await this.client
+    const logVersions = await this.client
       .updaterReadText(server, LOG)
-      .then(versionFromLog)
-      .catch(() => undefined);
-    if (logVersion) found.push(["logs/latest.log", logVersion]);
+      .then(versionsFromLog)
+      .catch(() => []);
+    for (const v of logVersions) found.push(["logs/latest.log", v]);
 
     if (new Set(found.map(([, v]) => v)).size > 1) {
       throw new Error(`Refused: the server's Minecraft version is unclear (${found.map(([where, v]) => `${where} says ${v}`).join(", ")}); restart the server and try again.`);
@@ -604,10 +614,14 @@ export class PluginUpdater {
       await this.client.updaterMove(server, `plugins/${entry.jar}`, archive);
     } catch (err) {
       const where = await this.reconcileArchiveMove(server, entry.jar, archive, (err as Error).message);
+      // The jar may not be in plugins/, so no later plugin in this batch may count on it.
+      if (!where.ok) names.set(entry.jar, new Set());
       return { ...base, status: "failed", reason: where.text, ...(where.ok ? {} : { archive_path: archive, needs_owner: true }) };
     }
     const fail = async (reason: string): Promise<UpdateResult> => {
       const restored = await this.restoreOld(server, entry.jar, archive);
+      // The old jar's names stay only when it is confirmed back in plugins/.
+      if (!restored.ok) names.set(entry.jar, new Set());
       return {
         ...base,
         status: "failed",
@@ -700,23 +714,41 @@ export class PluginUpdater {
   }
 
   /**
-   * Moves whatever is now at plugins/JAR to a .failed archive, then the archived old jar back. ok is
-   * false when the old jar may not be back in plugins/, which blocks every automatic restart.
+   * Moves whatever is now at plugins/JAR to a .failed archive, then the archived old jar back. After
+   * a move that reports an error, it looks where the jars are, since the panel may have moved them
+   * anyway (such as a timeout). ok is false when the old jar may not be back in plugins/, which
+   * blocks every automatic restart.
    */
   private async restoreOld(server: string, jar: string, archive: string): Promise<{ ok: boolean; text: string }> {
+    const checkBoth = `Ask the owner to check plugins/${jar} and ${PLUGIN_ARCHIVE_DIR}/ before the next restart, and put the old jar (from ${archive}) back in plugins/ if it is not there.`;
     let failedPath: string | undefined;
     try {
       if ((await this.client.updaterList(server, "plugins")).some((a) => a.name === jar)) {
         failedPath = await this.archivePath(server, jar, true);
-        await this.client.updaterMove(server, `plugins/${jar}`, failedPath);
+        try {
+          await this.client.updaterMove(server, `plugins/${jar}`, failedPath);
+        } catch (err) {
+          const where = await this.locate(server, jar, failedPath);
+          // Moved anyway: plugins/JAR is free and the new jar is in its .failed archive, so carry on.
+          if (!(where && !where.inPlugins && where.inArchive)) {
+            return { ok: false, text: `MOVING THE NEW JAR OUT OF plugins/ FAILED (${(err as Error).message}), so the old jar was not moved back; it is in ${archive}. ${checkBoth}` };
+          }
+        }
       }
-      await this.client.updaterMove(server, archive, `plugins/${jar}`);
-      return { ok: true, text: `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.` };
     } catch (err) {
-      return {
-        ok: false,
-        text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}${failedPath ? `, and the new one may be in ${failedPath}` : ""}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.`,
-      };
+      return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it should still be in ${archive}. ${checkBoth}` };
+    }
+    const done = `The old jar was moved back to plugins/${jar}${failedPath ? `, and the new one to ${failedPath}` : ""}.`;
+    try {
+      await this.client.updaterMove(server, archive, `plugins/${jar}`);
+      return { ok: true, text: done };
+    } catch (err) {
+      const where = await this.locate(server, jar, archive);
+      if (where && where.inPlugins && !where.inArchive) return { ok: true, text: `${done} (The panel reported an error but had moved it.)` };
+      if (where && !where.inPlugins && where.inArchive) {
+        return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}): it is in ${archive}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.` };
+      }
+      return { ok: false, text: `MOVING THE OLD JAR BACK FAILED (${(err as Error).message}), and where it is now could not be confirmed. ${checkBoth}` };
     }
   }
 
@@ -725,10 +757,7 @@ export class PluginUpdater {
    * anyway (such as a timeout): finds the jar, and moves it back if it is only in the archive.
    */
   private async reconcileArchiveMove(server: string, jar: string, archive: string, error: string): Promise<{ ok: boolean; text: string }> {
-    const archiveName = archive.slice(PLUGIN_ARCHIVE_DIR.length + 1);
-    const where = await Promise.all([this.client.updaterList(server, "plugins"), this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)])
-      .then(([plugins, archived]) => ({ inPlugins: plugins.some((a) => a.name === jar), inArchive: archived.some((a) => a.name === archiveName) }))
-      .catch(() => undefined);
+    const where = await this.locate(server, jar, archive);
     const failed = `Archiving the old jar to ${archive} failed (${error}).`;
     if (where?.inPlugins && !where.inArchive) return { ok: true, text: `${failed} plugins/${jar} is still in place; nothing was changed.` };
     if (where && !where.inPlugins && where.inArchive) {
@@ -736,10 +765,37 @@ export class PluginUpdater {
         await this.client.updaterMove(server, archive, `plugins/${jar}`);
         return { ok: true, text: `${failed} The panel had moved it anyway, so it was moved back to plugins/${jar}; nothing else was changed.` };
       } catch (err) {
-        return { ok: false, text: `${failed} The panel had moved it anyway, and MOVING IT BACK FAILED (${(err as Error).message}): it is in ${archive}. Ask the owner to move it back to plugins/${jar} in the panel before the next restart.` };
+        const again = await this.locate(server, jar, archive);
+        if (again?.inPlugins && !again.inArchive) return { ok: true, text: `${failed} The panel had moved it anyway; it was moved back to plugins/${jar} (that move also reported an error, but completed).` };
+        const at = again && !again.inPlugins && again.inArchive ? `it is in ${archive}` : `where it is now could not be confirmed; check plugins/${jar} and ${archive}`;
+        return { ok: false, text: `${failed} The panel had moved it anyway, and MOVING IT BACK FAILED (${(err as Error).message}): ${at}. Ask the owner to put it back in plugins/${jar} in the panel before the next restart.` };
       }
     }
     return { ok: false, text: `${failed} Where the jar is now could not be confirmed. Ask the owner to check that plugins/${jar} is in place (or in ${archive}) before the next restart.` };
+  }
+
+  /**
+   * Registry jars missing from plugins/ while an archive of them (JAR.TIMESTAMP, not .failed) is in
+   * old-jars/plugins/: a move back that never finished, in this call or an earlier one. Read from
+   * the server, so it holds across calls and processes. Throws when a listing fails.
+   */
+  private async strandedArchives(server: string): Promise<string[]> {
+    const hasDir = (list: FileAttributes[], name: string) => list.some((a) => a.name === name && isDirectory(a));
+    if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
+    if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
+    const archived = (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name);
+    const installed = new Set((await this.client.updaterList(server, "plugins")).map((a) => a.name));
+    return PLUGIN_SOURCES.map((e) => e.jar).filter(
+      (jar) => !installed.has(jar) && archived.some((n) => n.startsWith(`${jar}.`) && STAMP.test(n.slice(jar.length + 1))),
+    );
+  }
+
+  /** Whether plugins/JAR and an archive name in old-jars/plugins/ exist, or undefined when that can't be read. */
+  private async locate(server: string, jar: string, archive: string): Promise<{ inPlugins: boolean; inArchive: boolean } | undefined> {
+    const archiveName = archive.slice(PLUGIN_ARCHIVE_DIR.length + 1);
+    return Promise.all([this.client.updaterList(server, "plugins"), this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)])
+      .then(([plugins, archived]) => ({ inPlugins: plugins.some((a) => a.name === jar), inArchive: archived.some((a) => a.name === archiveName) }))
+      .catch(() => undefined);
   }
 
   /** Players online from the `list` command, or undefined when it can't be read. */
@@ -759,6 +815,11 @@ export class PluginUpdater {
    * a new boot can't be told from the last one, so there is no restart.
    */
   private async restartGate(server: string): Promise<{ baseline: string } | { refused: string }> {
+    const stranded = await this.strandedArchives(server).catch(() => undefined);
+    if (stranded === undefined) return { refused: `${PLUGIN_ARCHIVE_DIR}/ and plugins/ could not be listed to check that no archived jar is missing from plugins/` };
+    if (stranded.length) {
+      return { refused: `${stranded.map((jar) => `plugins/${jar}`).join(", ")} is missing while an archived copy is in ${PLUGIN_ARCHIVE_DIR}/ (an earlier update may not have finished); ask the owner to check before the next restart` };
+    }
     const baseline = await this.client.updaterReadText(server, LOG).catch(() => undefined);
     if (baseline === undefined) return { refused: "logs/latest.log could not be read first, so a new boot could not be told from the last one" };
     const players = await this.onlinePlayers(server);
@@ -777,10 +838,19 @@ export class PluginUpdater {
       return { error: (err as Error).message };
     }
     const deadline = Date.now() + this.restartTimeoutMs;
+    // A boot counts only when a log read that finished before the deadline shows its Done line;
+    // each read is cut off at the deadline, so the wait never runs past restartTimeoutMs.
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, this.pollMs));
-      const log = await this.client.updaterReadText(server, LOG).catch(() => undefined);
-      if (log === undefined) continue;
+      await new Promise((r) => setTimeout(r, Math.min(this.pollMs, Math.max(0, deadline - Date.now()))));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let timer: NodeJS.Timeout | undefined;
+      const log = await Promise.race([
+        this.client.updaterReadText(server, LOG).catch(() => undefined),
+        new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), remaining))),
+      ]);
+      clearTimeout(timer);
+      if (log === undefined || Date.now() > deadline) continue;
       // Until the log rotates it still starts with the baseline, so only its new lines count; a
       // rotated log belongs to the new boot.
       const fresh = log.startsWith(baseline) ? log.slice(baseline.length) : log;
@@ -790,17 +860,28 @@ export class PluginUpdater {
     return { timeout: true };
   }
 
+  /**
+   * Whether a plugin loaded: its exact enable line, and no failure to load or enable it. Rolled back
+   * only for a missing enable line, Paper's "Could not load" or "Error occurred while
+   * enabling/loading" for it, or an ERROR/SEVERE line of its own before it enabled. Its errors after
+   * enabling (such as a background task) are reported but don't fail it.
+   */
   private loadResult(lines: string[], name: string, version: string, jar: string): { ok: boolean; text: string } {
+    const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     // The version is compared whole, so "v5.5.70" never counts as 5.5.7.
-    const enable = new RegExp(`Enabling ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} v(\\S+)`);
-    const enabled = lines.some((l) => enable.exec(l)?.[1] === version);
-    const errors = lines
-      .filter((l) => (l.includes(jar) || l.includes(`[${name}]`) || l.includes(`${name} v`)) && /\b(ERROR|SEVERE)\b|Could not load|Error occurred while enabling/.test(l))
-      .slice(0, 5)
-      .map(redactSecrets);
-    if (enabled && !errors.length) return { ok: true, text: `enabled v${version}, with no load or enable errors in logs/latest.log` };
-    const missing = enabled ? [] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
-    return { ok: false, text: `failed: ${[...missing, ...errors].join(" | ")}` };
+    const enable = new RegExp(`Enabling ${esc(name)} v(\\S+)`);
+    const enabledAt = lines.findIndex((l) => enable.exec(l)?.[1] === version);
+    const fatal = new RegExp(`Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)}\\b`);
+    const own = (l: string) => l.includes(`[${name}]`) || l.includes(jar);
+    const isError = (l: string) => /\b(ERROR|SEVERE)\b/.test(l);
+    const failures = lines.filter((l, i) => fatal.test(l) || (own(l) && isError(l) && (enabledAt < 0 || i < enabledAt))).slice(0, 5).map(redactSecrets);
+    const later = enabledAt < 0 ? [] : lines.slice(enabledAt + 1).filter((l) => own(l) && isError(l) && !fatal.test(l)).slice(0, 3).map(redactSecrets);
+    if (enabledAt >= 0 && !failures.length) {
+      const note = later.length ? `; errors after enabling, not rolled back: ${later.join(" | ")}` : "";
+      return { ok: true, text: `enabled v${version}, with no load or enable errors in logs/latest.log${note}` };
+    }
+    const missing = enabledAt >= 0 ? [] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
+    return { ok: false, text: `failed: ${[...missing, ...failures].join(" | ")}` };
   }
 
   private async restartAndVerify(server: string, staged: UpdateResult[], baseline: string): Promise<string> {
