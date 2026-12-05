@@ -276,7 +276,7 @@ export class PebbleHostClient {
   // Paper's version file, download plugin jars, move a registry jar between plugins/ and
   // old-jars/plugins/, create those archive folders, and upload a registry jar under its own name.
 
-  /** Raw directory entries, with is_symlink as the panel sent it. */
+  /** Raw directory entries, with every field as the panel sent it. */
   updaterList(server: string, directory: string): Promise<FileAttributes[]> {
     return this.listAttributes(server, directory);
   }
@@ -575,16 +575,16 @@ export class PebbleHostClient {
   private async checkServerJarArchive(server: string, name: string, folder: string): Promise<void> {
     const root = await this.listAttributes(server, "/");
     const jar = root.find((a) => a.name === name);
-    if (!jar || isDirectory(jar) || jar.is_symlink === true) throw new Error(`Refused: ${name} is not a regular file in the server root.`);
-    checkSymlinkConfirmed(jar);
+    if (!jar || isDirectory(jar) || entryKind(jar) === "symlink") throw new Error(`Refused: ${name} is not a regular file in the server root.`);
+    if (entryKind(jar) !== "file") throw new Error(`Refused: ${name} is not a confirmed regular file; its type or symlink status could not be confirmed.`);
     const dir = root.find((a) => a.name === folder);
     if (!dir) {
       if (folder !== "old-jars") throw new Error(`Refused: ${folder}/ does not exist.`);
       await this.request("POST", this.filesPath(server, "create-folder"), { root: "/", name: folder });
       return;
     }
-    if (!isDirectory(dir) || dir.is_symlink === true) throw new Error(`Refused: ${folder} is not a regular folder.`);
-    checkSymlinkConfirmed(dir);
+    if (!isDirectory(dir) || entryKind(dir) === "symlink") throw new Error(`Refused: ${folder} is not a regular folder.`);
+    if (entryKind(dir) !== "directory") throw new Error(`Refused: ${folder} is not a confirmed regular folder; its type or symlink status could not be confirmed.`);
     if ((await this.listAttributes(server, folder)).some((a) => a.name === name)) {
       throw new Error(`Refused: ${folder}/${name} already exists; move_file never overwrites it.`);
     }
@@ -944,24 +944,62 @@ export interface ResourceAttributes {
   };
 }
 
+// The fields are typed unknown because only what the panel actually sends counts. PebbleHost's
+// files/list sends name, modified, mode, size, and mime; mode is a Go os.FileMode as a number.
 export interface FileAttributes {
   name: string;
   modified?: string | null;
   size?: number | string | null;
-  mime?: string | null;
-  mimetype?: string | null;
-  is_file?: boolean;
-  // Typed unknown: the panel is not confirmed to send it, so only a boolean false counts as "not a symlink".
+  mode?: unknown;
+  mime?: unknown;
+  mimetype?: unknown;
+  is_file?: unknown;
   is_symlink?: unknown;
 }
 
-/** Fails closed: an entry is only treated as not a symlink when the panel says is_symlink is exactly false. */
-function checkSymlinkConfirmed(a: FileAttributes): void {
-  if (a.is_symlink !== false) throw new Error(`Refused: symlink status could not be confirmed for ${a.name}.`);
+// Go os.FileMode type bits. 1 << 31 is negative in JS, so these are written as unsigned values.
+const MODE_DIR = 0x80000000;
+const MODE_SYMLINK = 0x08000000;
+// ModeDir | ModeSymlink | ModeDevice | ModeNamedPipe | ModeSocket | ModeCharDevice | ModeIrregular
+const MODE_TYPE_MASK = 0x80000000 + 0x08000000 + 0x04000000 + 0x02000000 + 0x01000000 + 0x00200000 + 0x00080000;
+
+function validMode(mode: unknown): number | undefined {
+  return typeof mode === "number" && Number.isInteger(mode) && mode >= 0 && mode <= 0xffffffff ? mode : undefined;
 }
 
+/**
+ * What a listed entry is, failing closed: "symlink" when any field says so, "file" or "directory"
+ * only when a field the panel sent positively confirms the type and that it is not a symlink, and
+ * undefined for anything else (another file type, or missing, malformed, or conflicting fields).
+ * The main check is mode's type bits; is_symlink false (with is_file) counts only without a mode.
+ */
+export function entryKind(a: FileAttributes): "file" | "directory" | "symlink" | undefined {
+  const mimes = [a.mime, a.mimetype].filter((m) => m !== undefined && m !== null).map((m) => (typeof m === "string" ? m.trim().toLowerCase() : m));
+  const mode = validMode(a.mode);
+  if (a.is_symlink === true || a.is_symlink === "true" || mimes.includes("inode/symlink")) return "symlink";
+  if (mode !== undefined && ((mode & MODE_SYMLINK) >>> 0) !== 0) return "symlink";
+  if (mimes.some((m) => typeof m !== "string")) return undefined;
+  if (a.is_symlink !== undefined && a.is_symlink !== false) return undefined;
+  if (a.is_file !== undefined && typeof a.is_file !== "boolean") return undefined;
+  const inode = mimes.some((m) => (m as string).startsWith("inode/"));
+  const dirMime = mimes.length > 0 && mimes.every((m) => m === "inode/directory");
+  if (a.mode !== undefined) {
+    if (mode === undefined) return undefined;
+    const type = (mode & MODE_TYPE_MASK) >>> 0;
+    if (type === 0 && !inode && a.is_file !== false) return "file";
+    if (type === MODE_DIR && (mimes.length === 0 || dirMime) && a.is_file !== true) return "directory";
+    return undefined;
+  }
+  if (a.is_symlink !== false) return undefined;
+  if (a.is_file === true && !inode) return "file";
+  if (a.is_file === false && (mimes.length === 0 || dirMime)) return "directory";
+  return undefined;
+}
+
+/** For listings only; checks that must not follow a symlink use entryKind. */
 export function isDirectory(a: FileAttributes): boolean {
-  return a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory";
+  const mode = validMode(a.mode);
+  return a.is_file === false || a.mime === "inode/directory" || a.mimetype === "inode/directory" || (mode !== undefined && ((mode & MODE_DIR) >>> 0) !== 0);
 }
 
 export interface FileEntry {

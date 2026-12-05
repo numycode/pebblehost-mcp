@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { parse } from "yaml";
 import { PLUGIN_ARCHIVE_DIR, redactSecrets } from "./guard.js";
-import { cleanConsoleLine, isDirectory, readCapped, type FileAttributes, type PebbleHostClient } from "./pebblehost.js";
+import { cleanConsoleLine, entryKind, isDirectory, readCapped, type FileAttributes, type PebbleHostClient } from "./pebblehost.js";
 import { PLUGIN_SOURCES, findPluginSource, type PluginSource, type PluginSourceEntry } from "./plugin-sources.js";
 
 /** Hosts each source type may be downloaded from, redirects included. https only, default port. */
@@ -389,7 +389,7 @@ export class PluginUpdater {
     const out: Inspection = { skipped: [] };
     const file = pluginFiles.find((a) => a.name === entry.jar);
     if (!file) return { ...out, error: `plugins/${entry.jar} is not installed.` };
-    if (isDirectory(file) || file.is_symlink !== false) {
+    if (entryKind(file) !== "file") {
       return { ...out, error: `plugins/${entry.jar} is not a regular file, or its symlink status could not be confirmed.` };
     }
     try {
@@ -688,7 +688,7 @@ export class PluginUpdater {
 
   /** True when a jar directly in plugins/ has this plugin name or provides it. */
   private async isInstalled(server: string, dep: string, pluginFiles: FileAttributes[], names: Map<string, Set<string>>): Promise<boolean> {
-    const jars = pluginFiles.filter((a) => !isDirectory(a) && a.is_symlink === false && /\.jar$/i.test(a.name)).map((a) => a.name);
+    const jars = pluginFiles.filter((a) => entryKind(a) === "file" && /\.jar$/i.test(a.name)).map((a) => a.name);
     // Registry jars of that name first, so the usual case downloads at most one jar.
     const hinted = PLUGIN_SOURCES.filter((e) => e.name === dep).map((e) => e.jar);
     for (const jar of [...hinted.filter((j) => jars.includes(j)), ...jars.filter((j) => !hinted.includes(j))]) {
@@ -719,7 +719,7 @@ export class PluginUpdater {
     const realDir = (list: FileAttributes[], name: string, where: string) => {
       const dir = list.find((a) => a.name === name);
       if (!dir) return undefined;
-      if (!isDirectory(dir) || dir.is_symlink !== false) {
+      if (entryKind(dir) !== "directory") {
         throw new Error(`${where} is not a regular folder, or its symlink status could not be confirmed.`);
       }
       return dir;
@@ -732,7 +732,7 @@ export class PluginUpdater {
     const root = await this.client.updaterList(server, "/");
     if (!realDir(root, "plugins", "plugins/")) throw new Error("plugins/ was not found.");
     const file = (await this.client.updaterList(server, "plugins")).find((a) => a.name === jar);
-    if (!file || isDirectory(file) || file.is_symlink !== false) {
+    if (!file || entryKind(file) !== "file") {
       throw new Error(`plugins/${jar} is not a regular file, or its symlink status could not be confirmed.`);
     }
     await ensure("/", "old-jars", "old-jars");
@@ -823,9 +823,9 @@ export class PluginUpdater {
     if (!hasDir(await this.client.updaterList(server, "/"), "old-jars")) return [];
     if (!hasDir(await this.client.updaterList(server, "old-jars"), "plugins")) return [];
     const archived = (await this.client.updaterList(server, PLUGIN_ARCHIVE_DIR)).map((a) => a.name);
-    // Fails closed: only an entry the panel confirms is a file (is_file true) and not a symlink
-    // counts as installed; a folder, or an entry without those fields, does not.
-    const installed = new Set((await this.client.updaterList(server, "plugins")).filter((a) => a.is_file === true && !isDirectory(a) && a.is_symlink === false).map((a) => a.name));
+    // Fails closed: only an entry the panel confirms is a regular file and not a symlink (see
+    // entryKind) counts as installed; a folder, or an entry without usable fields, does not.
+    const installed = new Set((await this.client.updaterList(server, "plugins")).filter((a) => entryKind(a) === "file").map((a) => a.name));
     return PLUGIN_SOURCES.map((e) => e.jar).filter(
       (jar) => !installed.has(jar) && archived.some((n) => n.startsWith(`${jar}.`) && STAMP.test(n.slice(jar.length + 1))),
     );
