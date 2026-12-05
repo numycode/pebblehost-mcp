@@ -1608,3 +1608,33 @@ test("enable checks use the full plugin name and its last lifecycle line, and on
   assert.deepEqual(powers, ["restart"]);
   assert.equal(ok.results[0].status, "enabled");
 });
+
+test("only a plugin's own lifecycle lines count, and errors after its first enable never roll it back", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+
+  // Another plugin's text naming LuckPerms' disable line doesn't mark it disabled.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70", "[12:01:01 INFO]: [OtherPlugin] Skipping: Disabling LuckPerms v5.5.70", "[12:01:02 INFO]: [OtherPlugin] Disabling LuckPerms v5.5.70"));
+  assert.equal((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "enabled");
+  assert.deepEqual(powers, ["restart"]);
+
+  // Enable, background ERROR, disable, re-enable: enabled, with the error reported.
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", boot(
+    "[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70",
+    "[12:01:01 ERROR]: [LuckPerms] Sync task failed",
+    "[12:01:02 INFO]: [LuckPerms] Disabling LuckPerms v5.5.70",
+    "[12:01:03 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70",
+  ));
+  const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(r.status, "enabled");
+  assert.match(r.load_result!, /errors after enabling, not rolled back: .*Sync task failed/);
+  assert.deepEqual(powers, ["restart"]);
+
+  // A plugin.yml prefix is the tag Paper uses on its lines.
+  const LP_PREFIXED = pluginJar("LuckPerms", "5.5.70", "prefix: LP\n");
+  const prefixed = sources(lpRoutes([lpVersion("5.5.70", LP_PREFIXED)], { "https://cdn.modrinth.com/data/Vebnzrzj/LuckPerms-Bukkit-5.5.70.jar": bytesOf(LP_PREFIXED) }));
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LP] Enabling LuckPerms v5.5.70"));
+  assert.equal((await updaterFor(prefixed.fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "enabled");
+});

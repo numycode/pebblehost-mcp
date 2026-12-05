@@ -118,6 +118,8 @@ export interface PluginDescriptor {
   /** Hard dependencies: plugin.yml depend, or required server dependencies in paper-plugin.yml. */
   depend: string[];
   provides: string[];
+  /** plugin.yml prefix: the tag Paper puts on the plugin's own log lines instead of its name. */
+  prefix?: string;
 }
 
 interface ZipEntry {
@@ -204,7 +206,7 @@ function parseDescriptor(text: string, file: string): PluginDescriptor {
       }
     }
   }
-  return { name: d.name, version: d.version, depend, provides: strings(d.provides) };
+  return { name: d.name, version: d.version, depend, provides: strings(d.provides), ...(typeof d.prefix === "string" && d.prefix ? { prefix: d.prefix } : {}) };
 }
 
 /** Reads plugin.yml or paper-plugin.yml (which Paper prefers) from a jar's bytes. */
@@ -304,6 +306,8 @@ export class PluginUpdater {
   private readonly pollMs: number;
   private readonly consoleWaitMs: number | undefined;
   private lastStampMs = 0;
+  /** Per staged result, the log tags of its old and new jar, for the post-restart checks. */
+  private readonly logTags = new WeakMap<UpdateResult, { old: string; new: string }>();
 
   constructor(
     private readonly client: PebbleHostClient,
@@ -653,7 +657,7 @@ export class PluginUpdater {
       return fail(`Downloading the uploaded jar again to verify it failed (${(err as Error).message}).`);
     }
     names.set(entry.jar, new Set([desc.name, ...desc.provides]));
-    return {
+    const staged: UpdateResult = {
       ...base,
       status: "staged",
       new_version: desc.version,
@@ -662,6 +666,8 @@ export class PluginUpdater {
       archive_path: archive,
       reason: undefined,
     };
+    this.logTags.set(staged, { old: installed.prefix ?? installed.name, new: desc.prefix ?? desc.name });
+    return staged;
   }
 
   /** True when a jar directly in plugins/ has this plugin name or provides it. */
@@ -925,40 +931,49 @@ export class PluginUpdater {
   }
 
   /**
-   * Whether a plugin loaded: its exact enable line, and no failure to load or enable it. Rolled back
-   * only for a missing enable line, Paper's "Could not load" or "Error occurred while
-   * enabling/loading" for it, or an ERROR/SEVERE line of its own before it enabled. Its errors after
-   * enabling (such as a background task) are reported but don't fail it.
+   * Whether a plugin loaded. Only its own lifecycle lines count: the message right after the server's
+   * log prefix is "[TAG] Enabling|Disabling NAME vVERSION", where TAG is its logger tag (plugin.yml
+   * prefix, or its name), so another plugin's text never counts. Its last such line before Done
+   * must enable this exact version. Rolled back also for Paper's "Could not load" or "Error occurred
+   * while enabling/loading" for it, or its own ERROR/SEVERE before it first enabled; its errors after
+   * that first enable (such as a background task, even across a disable and re-enable) are reported.
    */
-  private loadResult(lines: string[], name: string, version: string, jar: string): { ok: boolean; text: string } {
+  private loadResult(lines: string[], name: string, version: string, jar: string, tag: string): { ok: boolean; text: string } {
+    // Every variable part is escaped, so these patterns are fixed text plus \S+.
     const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Only the boot itself (up to its Done line) decides whether the plugin is enabled.
     const doneAt = lines.findIndex((l) => /Done \([\d.,]+s\)!/.test(l));
-    const boot = doneAt < 0 ? lines : lines.slice(0, doneAt + 1);
-    // The plugin's last enable or disable line wins, so one that disables itself after enabling has
-    // failed, and one re-enabled later counts. The version is compared whole (v5.5.70 is not 5.5.7).
-    const lifecycle = new RegExp(`(Enabling|Disabling) ${esc(name)} v(\\S+)`);
-    let lastAt = -1;
-    let last: RegExpExecArray | null = null;
-    boot.forEach((l, i) => {
-      const m = lifecycle.exec(l);
-      if (m) [lastAt, last] = [i, m];
-    });
-    const lastEvent = last as RegExpExecArray | null;
-    const enabledAt = lastEvent?.[1] === "Enabling" && lastEvent[2] === version ? lastAt : -1;
+    const bootEnd = doneAt < 0 ? lines.length : doneAt + 1;
+    const lifecycle = new RegExp(`${SERVER_PREFIX}\\[${esc(tag)}\\] (Enabling|Disabling) ${esc(name)} v(\\S+)\\s*$`);
+    let firstEnabledAt = -1;
+    let last: { at: number; kind: string; version: string; text: string } | undefined;
+    for (let i = 0; i < bootEnd; i++) {
+      const m = lifecycle.exec(cleanConsoleLine(lines[i]));
+      if (!m) continue;
+      last = { at: i, kind: m[1], version: m[2], text: lines[i] };
+      if (firstEnabledAt < 0 && m[1] === "Enabling" && m[2] === version) firstEnabledAt = i;
+    }
+    // The final state comes from the last lifecycle line; the error boundary from the first enable.
+    const enabledNow = last?.kind === "Enabling" && last.version === version;
     // Paper names the plugin then " v<version>", so "Multiverse-Core-Addon v1" never counts as Multiverse-Core.
     const fatal = new RegExp(`Could not load '?plugins/${esc(jar)}|Error occurred while (?:enabling|loading) ${esc(name)} v`);
-    const own = (l: string) => l.includes(`[${name}]`) || l.includes(jar);
+    const own = (l: string) => l.includes(`[${tag}]`) || l.includes(jar);
     const isError = (l: string) => /\b(ERROR|SEVERE)\b/.test(l);
-    const failures = lines.filter((l, i) => fatal.test(l) || (own(l) && isError(l) && (enabledAt < 0 || i < enabledAt))).slice(0, 5).map(redactSecrets);
-    const later = enabledAt < 0 ? [] : lines.slice(enabledAt + 1).filter((l) => own(l) && isError(l) && !fatal.test(l)).slice(0, 3).map(redactSecrets);
-    if (enabledAt >= 0 && !failures.length) {
+    const failures = lines.filter((l, i) => fatal.test(l) || (own(l) && isError(l) && (firstEnabledAt < 0 || i < firstEnabledAt))).slice(0, 5).map(redactSecrets);
+    const later = firstEnabledAt < 0 ? [] : lines.slice(firstEnabledAt + 1).filter((l) => own(l) && isError(l) && !fatal.test(l)).slice(0, 3).map(redactSecrets);
+    if (enabledNow && !failures.length) {
       const note = later.length ? `; errors after enabling, not rolled back: ${later.join(" | ")}` : "";
       return { ok: true, text: `enabled v${version}, with no load or enable errors in logs/latest.log${note}` };
     }
-    const missing =
-      enabledAt >= 0 ? [] : lastEvent?.[1] === "Disabling" ? [`${name} disabled itself during startup ("${lastEvent[0]}")`] : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
+    const missing = enabledNow
+      ? []
+      : last?.kind === "Disabling"
+        ? [`${name} disabled itself during startup ("${last.text}")`]
+        : [`no "Enabling ${name} v${version}" line in logs/latest.log`];
     return { ok: false, text: `failed: ${[...missing, ...failures].join(" | ")}` };
+  }
+
+  private tagOf(r: UpdateResult, which: "old" | "new"): string {
+    return this.logTags.get(r)?.[which] ?? r.plugin;
   }
 
   private async restartAndVerify(server: string, staged: UpdateResult[], baseline: string): Promise<string> {
@@ -975,7 +990,7 @@ export class PluginUpdater {
     const failed: UpdateResult[] = [];
     const kept: UpdateResult[] = [];
     for (const r of staged) {
-      const result = this.loadResult(first.lines, r.plugin, r.new_version!, r.jar);
+      const result = this.loadResult(first.lines, r.plugin, r.new_version!, r.jar, this.tagOf(r, "new"));
       r.load_result = result.text;
       if (result.ok) {
         r.status = "enabled";
@@ -1012,12 +1027,12 @@ export class PluginUpdater {
       return `Restarted with 0 players online; some plugins failed and were rolled back, but ${why}.`;
     }
     for (const r of rolledBack) {
-      const old = this.loadResult(again.lines, r.plugin, r.old_version!, r.jar);
+      const old = this.loadResult(again.lines, r.plugin, r.old_version!, r.jar, this.tagOf(r, "old"));
       r.load_result += ` | After the rollback restart, the old version ${old.ok ? "enabled again" : old.text}.`;
     }
     // Updates that enabled on the first boot are checked again, but not rolled back: that would need a third restart.
     for (const r of kept) {
-      const now = this.loadResult(again.lines, r.plugin, r.new_version!, r.jar);
+      const now = this.loadResult(again.lines, r.plugin, r.new_version!, r.jar, this.tagOf(r, "new"));
       if (now.ok) r.load_result += " | Enabled again after the rollback restart.";
       else {
         r.status = "failed";
