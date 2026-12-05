@@ -257,6 +257,20 @@ export class PebbleHostClient {
     return runQueued(this.pluginQueues, server.toLowerCase().slice(0, 8), fn);
   }
 
+  /** Per server, unresolved plugin_update recoveries: jar -> the archive holding its old jar. */
+  private readonly pluginRecoveries = new Map<string, Map<string, string>>();
+
+  /**
+   * The unresolved plugin_update recoveries of a server (jar -> archive path), kept for this
+   * process, so a later call (from any session) still refuses to restart until each is resolved.
+   */
+  pluginRecoveriesFor(server: string): Map<string, string> {
+    const key = server.toLowerCase().slice(0, 8);
+    let m = this.pluginRecoveries.get(key);
+    if (!m) this.pluginRecoveries.set(key, (m = new Map()));
+    return m;
+  }
+
   // For the plugin updater only (src/plugin-updater.ts). These skip the file tools' guards on
   // purpose and check their own narrower rules instead: they only list folders, read the log and
   // Paper's version file, download plugin jars, move a registry jar between plugins/ and

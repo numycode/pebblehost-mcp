@@ -553,6 +553,9 @@ export class PluginUpdater {
         restartNote = await this.restartAndVerify(server, staged, gate.baseline);
       }
     }
+    // Remembered for later calls: their restarts stay blocked until the owner deals with these.
+    const pending = this.client.pluginRecoveriesFor(server);
+    for (const r of results) if (r.needs_owner && r.archive_path) pending.set(r.jar, r.archive_path);
     return { minecraft_version: mc, restart: restartNote, results };
   }
 
@@ -815,6 +818,18 @@ export class PluginUpdater {
    * a new boot can't be told from the last one, so there is no restart.
    */
   private async restartGate(server: string): Promise<{ baseline: string } | { refused: string }> {
+    // A recovery that needed the owner (such as a bad upload that couldn't leave plugins/) stays a
+    // blocker until its archived old jar is no longer in the archive: moved back, or otherwise
+    // handled by the owner in the panel.
+    const pending = this.client.pluginRecoveriesFor(server);
+    for (const [jar, archive] of pending) {
+      const where = await this.locate(server, jar, archive);
+      if (where === undefined) return { refused: `${PLUGIN_ARCHIVE_DIR}/ could not be listed to check the unfinished update of ${jar}` };
+      if (where.inArchive) {
+        return { refused: `an earlier update of ${jar} needs the owner: its old jar is still in ${archive}. Once the owner has put plugins/${jar} right in the panel and moved that archive out, restarts are allowed again` };
+      }
+      pending.delete(jar);
+    }
     const stranded = await this.strandedArchives(server).catch(() => undefined);
     if (stranded === undefined) return { refused: `${PLUGIN_ARCHIVE_DIR}/ and plugins/ could not be listed to check that no archived jar is missing from plugins/` };
     if (stranded.length) {
@@ -850,7 +865,7 @@ export class PluginUpdater {
         new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), remaining))),
       ]);
       clearTimeout(timer);
-      if (log === undefined || Date.now() > deadline) continue;
+      if (log === undefined || Date.now() >= deadline) continue;
       // Until the log rotates it still starts with the baseline, so only its new lines count; a
       // rotated log belongs to the new boot.
       const fresh = log.startsWith(baseline) ? log.slice(baseline.length) : log;

@@ -878,6 +878,7 @@ function resetServer(installed: Record<string, Buffer> = {}) {
   onPower = undefined;
   uploadMode = "ok";
   failUploads.clear();
+  client.pluginRecoveriesFor("5f1680e2").clear();
   renameFails = undefined;
   renameErrorsAfter = undefined;
   powerFails = false;
@@ -1446,7 +1447,9 @@ test("a jar left out of plugins/ by an earlier call blocks later restarts and de
   assert.equal(batch[0].needs_owner, true);
   assert.match(batch[1].reason!, /requires Multiverse-Core, which is not installed/);
 
-  // A later call for another plugin still won't restart while the earlier jar is only in the archive.
+  // A later call for another plugin still won't restart while the earlier jar is only in the archive,
+  // even without this process's record of it (as after an MCP restart): the server itself shows it.
+  client.pluginRecoveriesFor("5f1680e2").clear();
   renameFails = undefined;
   failUploads.clear();
   binFiles.set("plugins/LuckPerms.jar", LP_OLD);
@@ -1493,4 +1496,36 @@ test("an error a plugin logs after enabling is reported but does not roll it bac
   const boots = [boot("[12:01:00 ERROR]: [LuckPerms] Could not read config", "[12:01:01 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70"), boot("[12:02:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.10")];
   onPower = () => files.set("logs/latest.log", boots[powers.length - 1]);
   assert.equal((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "rolled back");
+});
+
+test("a bad upload that can't leave plugins/ blocks later restarts until its archive is dealt with", async () => {
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)], mvRoutes));
+  resetServer({ "LuckPerms.jar": LP_OLD, [MV_JAR]: MV_OLD });
+  uploadMode = "corrupt";
+  // The first move from plugins/ archives the old jar; the second (the bad upload to .failed) fails.
+  let movesFromPlugins = 0;
+  renameFails = (from) => from === "plugins/LuckPerms.jar" && ++movesFromPlugins === 2;
+  const first = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], false)).results[0];
+  assert.equal(first.needs_owner, true);
+  const archive = first.archive_path!;
+  assert.ok(binFiles.has("plugins/LuckPerms.jar") && binFiles.has(archive), "the bad jar is in plugins/ and the old one archived");
+
+  // A later call (another updater, as another session would have) stages another plugin but won't restart.
+  uploadMode = "ok";
+  renameFails = undefined;
+  const later = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
+  assert.equal(later.results[0].status, "staged");
+  assert.match(later.restart, /an earlier update of LuckPerms\.jar needs the owner/);
+  assert.deepEqual(powers, []);
+
+  // Once the owner has put the old jar back (the archive is gone), restarts are allowed again.
+  binFiles.set("plugins/LuckPerms.jar", binFiles.get(archive)!);
+  binFiles.delete(archive);
+  binFiles.set(`plugins/${MV_JAR}`, MV_OLD);
+  // Each test updater uses the same clock, so clear the earlier Multiverse archive's name.
+  for (const p of [...binFiles.keys()]) if (p.startsWith(`old-jars/plugins/${MV_JAR}.`)) binFiles.delete(p);
+  onPower = () => files.set("logs/latest.log", boot("[12:06:00 INFO]: [Multiverse-Core] Enabling Multiverse-Core v5.8.2"));
+  const after = await updaterFor(fetch).update("5f1680e2", [MV_JAR], true);
+  assert.deepEqual(powers, ["restart"]);
+  assert.equal(after.results[0].status, "enabled");
 });
