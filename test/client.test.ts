@@ -8,7 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
-import { loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
+import { readFileSync } from "node:fs";
+import { entryKind, loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
 import { fetchAllowed, PluginUpdater, SOURCE_HOSTS, versionFromVersionCommand, versionsFromLog } from "../src/plugin-updater.js";
 import { createMcpServer } from "../src/server.js";
 
@@ -23,7 +24,7 @@ let silent = false;
 // Folders the fake panel lists in plugins/.
 const pluginDirs: string[] = [];
 // Raw entries the fake panel lists in other folders, by directory query.
-const listings = new Map<string, Array<{ name: string; is_file: boolean; is_symlink?: unknown }>>();
+const listings = new Map<string, Array<{ name: string } & Record<string, unknown>>>();
 const commands: string[] = [];
 const sockets = new Set<(line: string) => void>();
 const wsOrigins: string[] = [];
@@ -36,6 +37,11 @@ const binFiles = new Map<string, Buffer>();
 const dirs = new Set<string>();
 // Extra attributes merged into a listed entry, by path (such as an unconfirmed is_symlink).
 const attrOverride = new Map<string, Record<string, unknown>>();
+// The attributes PebbleHost's files/list really sends for a folder and a jar in plugins/ (sanitized:
+// only name, modified, mode, size, and mime, with no is_file or is_symlink).
+const [REAL_DIR, REAL_JAR] = JSON.parse(readFileSync(new URL("../../test/fixtures/pebblehost-files-list.json", import.meta.url), "utf8")) as Array<Record<string, unknown>>;
+// "pebblehost" lists folders and files in that real shape; "legacy" with is_file and is_symlink false.
+let panelShape = "legacy" as "legacy" | "pebblehost";
 // Console lines printed for a command instead of "ran COMMAND".
 const consoleReplies = new Map<string, string[]>();
 const powers: string[] = [];
@@ -109,8 +115,8 @@ const http = createServer(async (req, res) => {
     if (listings.has(directory)) return json(200, { object: "list", data: listings.get(directory)!.map((attributes) => ({ attributes })) });
     const dir = norm(directory);
     const entries: Array<Record<string, unknown>> = [
-      ...[...dirs].filter((d) => parentOf(d) === dir).map((d) => ({ name: baseName(d), is_file: false, is_symlink: false, size: 0, ...attrOverride.get(d) })),
-      ...[...binFiles].filter(([p]) => parentOf(p) === dir).map(([p, b]) => ({ name: baseName(p), is_file: true, is_symlink: false, size: b.length, ...attrOverride.get(p) })),
+      ...[...dirs].filter((d) => parentOf(d) === dir).map((d) => ({ ...(panelShape === "pebblehost" ? REAL_DIR : { is_file: false, is_symlink: false, size: 0 }), name: baseName(d), ...attrOverride.get(d) })),
+      ...[...binFiles].filter(([p]) => parentOf(p) === dir).map(([p, b]) => ({ ...(panelShape === "pebblehost" ? REAL_JAR : { is_file: true, is_symlink: false }), name: baseName(p), size: b.length, ...attrOverride.get(p) })),
     ];
     const legacy = (directory === "plugins" ? pluginDirs : []).filter((name) => !entries.some((e) => e.name === name));
     entries.push(...legacy.map((name) => ({ name, is_file: false, size: 0 })));
@@ -741,9 +747,9 @@ test("move_file archives a root paper-*.jar without overwriting or following sym
     await assert.rejects(move(`old-jars/${jar}`), /not a regular file/);
     listings.set("/", [{ name: jar, is_file: true, is_symlink: false }, { name: "old-jars", is_file: false, is_symlink: true }]);
     await assert.rejects(move(`old-jars/${jar}`), /not a regular folder/);
-    // Fails closed: only is_symlink exactly false passes, for the jar and for the folder.
+    // Fails closed: only is_symlink exactly false passes, for the jar and for the folder; true or "true" is a symlink.
     for (const is_symlink of [undefined, null, "false", 0, true, "true", 1]) {
-      const unconfirmed = is_symlink !== true;
+      const unconfirmed = is_symlink !== true && is_symlink !== "true";
       const entry = is_symlink === undefined ? {} : { is_symlink };
       listings.set("/", [{ name: jar, is_file: true, ...entry }, { name: "old-jars", is_file: false, is_symlink: false }]);
       await assert.rejects(move(`old-jars/${jar}`), unconfirmed ? /symlink status could not be confirmed/ : /not a regular file/, `jar ${String(is_symlink)}`);
@@ -878,6 +884,7 @@ function resetServer(installed: Record<string, Buffer> = {}) {
   binFiles.clear();
   dirs.clear();
   attrOverride.clear();
+  panelShape = "legacy";
   listings.clear();
   calls.length = 0;
   powers.length = 0;
@@ -1681,4 +1688,131 @@ test("plugin_update checks every move the panel accepts, and reads only the serv
   resetServer({ "LuckPerms.jar": LP_OLD });
   onPower = () => files.set("logs/latest.log", `${boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70")}[12:05:01 INFO]: <Steve> Error occurred while enabling LuckPerms v\n`);
   assert.equal((await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0].status, "enabled");
+});
+
+test("entryKind confirms a file or folder only from fields that say so, and any symlink signal refuses", () => {
+  // The real PebbleHost shape: mode is a Go os.FileMode (ModeDir is 1 << 31), with no is_file or is_symlink.
+  assert.equal(entryKind(REAL_DIR as { name: string }), "directory");
+  assert.equal(entryKind(REAL_JAR as { name: string }), "file");
+  const kind = (attrs: Record<string, unknown>) => entryKind({ name: "x", ...attrs });
+  const file = { mode: REAL_JAR.mode, mime: REAL_JAR.mime };
+  const dir = { mode: REAL_DIR.mode, mime: REAL_DIR.mime };
+  const SYMLINK = 2 ** 27;
+  // A symlink to a file or a folder, by every signal together and each alone.
+  for (const [attrs, label] of [
+    [{ mode: SYMLINK + 0o777, mime: "inode/symlink" }, "symlink mode and mime"],
+    [{ mode: SYMLINK + 0o777 }, "symlink mode alone"],
+    [{ mode: SYMLINK + 0o777, mime: "application/java-archive" }, "symlink mode with a file's mime"],
+    [{ mode: SYMLINK + 0o755, mime: "inode/directory" }, "symlink to a folder"],
+    [{ mode: 2 ** 31 + SYMLINK + 0o755, mime: "inode/directory" }, "symlink and folder bits"],
+    [{ ...file, mime: "inode/symlink" }, "symlink mime with a file's mode"],
+    [{ ...dir, mimetype: "inode/symlink" }, "symlink mimetype with a folder's mode"],
+    [{ mime: "inode/symlink" }, "symlink mime alone"],
+    [{ ...file, is_symlink: true }, "is_symlink true"],
+    [{ ...dir, is_symlink: "true" }, "is_symlink \"true\""],
+    [{ mode: SYMLINK + 0o777, is_file: true, is_symlink: false }, "is_symlink false contradicted by mode"],
+  ] as const) {
+    assert.equal(kind(attrs), "symlink", label);
+  }
+  // Missing, malformed, or other file types: never confirmed.
+  const unconfirmed: Array<[Record<string, unknown>, string]> = [
+    [{ mime: "application/java-archive", size: 1 }, "no mode"],
+    [{ mime: "inode/directory" }, "folder mime without a mode"],
+    [{}, "no fields"],
+    ...["420", "-rw-r--r--", -1, 420.5, 2 ** 32, Number.NaN, Infinity, true, null].map((mode): [Record<string, unknown>, string] => [{ mode, mime: "application/java-archive" }, `mode ${String(mode)}`]),
+    [{ mode: 2 ** 24 + 0o755 }, "socket"],
+    [{ mode: 2 ** 25 + 0o644 }, "named pipe"],
+    [{ mode: 2 ** 26 + 0o644 }, "device"],
+    [{ mode: 2 ** 26 + 2 ** 21 + 0o644 }, "character device"],
+    [{ mode: 2 ** 19 + 0o644 }, "irregular"],
+    [{ mode: 0o644, mime: "inode/directory" }, "file mode with a folder's mime"],
+    [{ mode: REAL_DIR.mode, mime: "application/java-archive" }, "folder mode with a file's mime"],
+    [{ ...file, mime: 7 }, "non-string mime"],
+    [{ ...file, is_symlink: "false" }, "is_symlink \"false\""],
+    [{ ...file, is_symlink: 0 }, "is_symlink 0"],
+    [{ ...file, is_file: false }, "file mode with is_file false"],
+    [{ ...file, is_file: "false" }, "file mode with is_file \"false\""],
+    [{ ...dir, is_file: "true" }, "folder mode with is_file \"true\""],
+    [{ ...file, is_file: null }, "file mode with is_file null"],
+    [{ is_file: "true", is_symlink: false }, "is_file \"true\" without a mode"],
+    [{ mode: "420", is_file: true, is_symlink: false }, "is_symlink false with a garbage mode"],
+    [{ mode: null, is_file: true, is_symlink: false }, "is_symlink false with a null mode"],
+    [{ is_file: true }, "is_file alone"],
+    [{ is_symlink: false }, "is_symlink false without a type"],
+  ];
+  for (const [attrs, label] of unconfirmed) assert.equal(kind(attrs), undefined, label);
+  // is_symlink exactly false still confirms, if a panel sends it with is_file.
+  assert.equal(kind({ is_file: true, is_symlink: false }), "file");
+  assert.equal(kind({ is_file: false, is_symlink: false }), "directory");
+  assert.equal(kind({ ...file, is_symlink: false }), "file");
+});
+
+test("move_file archives a root paper-*.jar listed in PebbleHost's real shape, and refuses symlinks and unknown types there", async () => {
+  const jar = "paper-1.21.4-232.jar";
+  const move = () => client.renameFile("5f1680e2", jar, `old-jars/${jar}`);
+  const realJar = { ...REAL_JAR, name: jar };
+  const realDir = { ...REAL_DIR, name: "old-jars" };
+  try {
+    calls.length = 0;
+    listings.set("/", [realJar, realDir]);
+    listings.set("old-jars", []);
+    await move();
+    assert.deepEqual(calls.map((c) => c.path), ["files/rename"]);
+    calls.length = 0;
+    listings.set("/", [{ ...realJar, mode: 2 ** 27 + 0o777, mime: "inode/symlink" }, realDir]);
+    await assert.rejects(move(), /not a regular file/);
+    listings.set("/", [realJar, { ...realDir, mode: 2 ** 27 + 0o777, mime: "inode/symlink" }]);
+    await assert.rejects(move(), /not a regular folder/);
+    listings.set("/", [{ ...realJar, mode: undefined }, realDir]);
+    await assert.rejects(move(), /symlink status could not be confirmed/);
+    listings.set("/", [realJar, { ...realDir, mode: "drwxr-xr-x" }]);
+    await assert.rejects(move(), /symlink status could not be confirmed/);
+    listings.set("/", [{ ...realJar, mode: 2 ** 24 + 0o644 }, realDir]);
+    await assert.rejects(move(), /symlink status could not be confirmed/);
+    assert.equal(calls.length, 0);
+  } finally {
+    listings.clear();
+  }
+});
+
+test("with PebbleHost's real listing shape, plugin_updates_check reads the jars and plugin_update archives and restarts", async () => {
+  resetServer({ "LuckPerms.jar": LP_OLD });
+  panelShape = "pebblehost";
+  const { fetch } = sources(lpRoutes([lpVersion("5.5.70", LP_NEW)]));
+  const lp = (await updaterFor(fetch).check("5f1680e2")).plugins.find((p) => p.jar === "LuckPerms.jar")!;
+  assert.equal(lp.error, undefined);
+  assert.equal(lp.installed_version, "5.5.10");
+  assert.equal(lp.candidate?.version, "5.5.70");
+
+  onPower = () => files.set("logs/latest.log", boot("[12:01:00 INFO]: [LuckPerms] Enabling LuckPerms v5.5.70"));
+  const r = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+  assert.equal(r.status, "enabled");
+  assert.equal(r.archive_path, `old-jars/plugins/LuckPerms.jar.${STAMP}`);
+  assert.deepEqual(binFiles.get(`old-jars/plugins/LuckPerms.jar.${STAMP}`), LP_OLD);
+  assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_NEW);
+  assert.deepEqual(powers, ["restart"]);
+
+  // A symlinked jar or archive folder in the same shape is still refused, and nothing moves.
+  for (const [path, attrs] of [
+    ["plugins/LuckPerms.jar", { mode: 2 ** 27 + 0o777, mime: "inode/symlink" }],
+    ["plugins/LuckPerms.jar", { mode: 2 ** 27 + 0o777 }],
+    ["plugins/LuckPerms.jar", { mode: undefined }],
+    ["old-jars", { mode: 2 ** 27 + 0o777, mime: "inode/symlink" }],
+    ["old-jars/plugins", { mime: "inode/symlink" }],
+  ] as const) {
+    resetServer({ "LuckPerms.jar": LP_OLD });
+    panelShape = "pebblehost";
+    dirs.add("old-jars").add("old-jars/plugins");
+    attrOverride.set(path, attrs);
+    if (path === "plugins/LuckPerms.jar") {
+      const checked = (await updaterFor(fetch).check("5f1680e2")).plugins.find((p) => p.jar === "LuckPerms.jar")!;
+      assert.match(checked.error!, /not a regular file, or its symlink status could not be confirmed/, `${path} ${JSON.stringify(attrs)}`);
+    }
+    const refused = (await updaterFor(fetch).update("5f1680e2", ["LuckPerms.jar"], true)).results[0];
+    assert.equal(refused.status, "refused", `${path} ${JSON.stringify(attrs)}`);
+    assert.match(refused.reason!, /symlink status could not be confirmed/);
+    assert.deepEqual(binFiles.get("plugins/LuckPerms.jar"), LP_OLD);
+    assert.ok(![...binFiles.keys()].some((p) => p.startsWith("old-jars/")));
+    assert.deepEqual(powers, []);
+  }
 });
