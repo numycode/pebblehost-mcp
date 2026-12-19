@@ -234,7 +234,8 @@ test("MCP_SERVICE_TOKEN must be long and differ from the other secrets", () => {
   assert.equal(loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: "  " }).serviceToken, undefined, "blank means unset");
   assert.equal(loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: SERVICE_TOKEN }).serviceToken, SERVICE_TOKEN);
   assert.throws(() => loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: "short" }), /at least 32/);
-  assert.throws(() => loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: CLIENT_SECRET }), /must differ/);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: `${"a".repeat(20)} ${"b".repeat(20)}` }), /whitespace/);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_OAUTH_CLIENT_SECRET: SERVICE_TOKEN, MCP_SERVICE_TOKEN: SERVICE_TOKEN }), /must differ/);
   assert.throws(() => loadHttpConfig({ ...env, MCP_OWNER_PASSWORD: SERVICE_TOKEN, MCP_SERVICE_TOKEN: SERVICE_TOKEN }), /must differ/);
 });
 

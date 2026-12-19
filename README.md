@@ -323,7 +323,7 @@ The server is its own OAuth 2.1 authorization server, built for one owner:
 - **Refresh tokens rotate.** Each works once; presenting a used one revokes every token from that sign-in, so a stolen refresh token stops working as soon as either party uses it again. The record of used refresh tokens is kept in memory, so it is lost on restart.
 - **Password guessing is limited** to 10 failed attempts per address per 15 minutes, and 30 failed attempts per hour from all addresses together. While someone is guessing, that cap can also hold you off for up to an hour.
 - **Every `/mcp` request needs a valid access token.** Without one the server answers `401` with a `WWW-Authenticate` header pointing at its OAuth metadata, which is how Claude starts sign-in.
-- **Optional service token.** For an MCP client that can't use this sign-in, such as an agent whose OAuth callback URL changes on every attempt, set `MCP_SERVICE_TOKEN`. `/mcp` then also accepts it as `Authorization: Bearer <token>`. It skips the owner password and doesn't expire, so store it as a secret, give it only to clients you control, and rotate it by changing the variable and restarting. Leave it unset to allow OAuth only.
+- **Optional service token.** For an MCP client that can't use this sign-in, such as an agent whose OAuth callback URL changes on every attempt, set `MCP_SERVICE_TOKEN`. `/mcp` then also accepts it as `Authorization: Bearer <token>`. It skips the owner password and doesn't expire, so store it as a secret and give it only to clients you control. To rotate it, change the variable and recreate the container (`docker rm -f` and `docker run` with the same options): `docker restart` keeps the old environment, so the old token would keep working. Leave it unset to allow OAuth only.
 
 ### HTTP configuration
 
@@ -338,7 +338,7 @@ These are in addition to the `PEBBLEHOST_*` variables above.
 | `MCP_OWNER_PASSWORD` | Yes | At least 12 characters; asked for on the sign-in page. Use a long random one. |
 | `HOST`, `PORT` | No | Listen address. Default `127.0.0.1:3000`; the Docker image uses `0.0.0.0:3000`. |
 | `MCP_TRUST_PROXY` | No | Comma-separated proxies whose `X-Forwarded-For` is trusted for rate limiting: IP addresses, CIDR ranges, or `loopback`. Set it to `cloudflared`'s address, such as `172.30.0.2` in the Docker setup below, or `loopback` when `cloudflared` runs on the same host. Default: trust no proxy. All requests then share the proxy's limits; nothing breaks, but one guesser can hold you off the sign-in page. |
-| `MCP_SERVICE_TOKEN` | No | A static Bearer token that `/mcp` also accepts, for clients that can't use the OAuth sign-in. At least 32 characters, different from the client secret and owner password. Generate with `openssl rand -base64 48`. Default: unset, OAuth only. |
+| `MCP_SERVICE_TOKEN` | No | A static Bearer token that `/mcp` also accepts, for clients that can't use the OAuth sign-in. At least 32 characters, different from the client secret and owner password. No whitespace. Generate with `openssl rand -base64 48`. Default: unset, OAuth only. |
 
 ### Run it with Docker behind a Cloudflare Tunnel
 

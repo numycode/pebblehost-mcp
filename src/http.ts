@@ -92,6 +92,8 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
   const serviceToken = env.MCP_SERVICE_TOKEN?.trim() || undefined;
   if (serviceToken !== undefined) {
     if (serviceToken.length < 32) problems.push("MCP_SERVICE_TOKEN must be at least 32 characters.");
+    // The SDK's bearer parser splits the Authorization header on spaces, so such a token could never match.
+    else if (/\s/.test(serviceToken)) problems.push("MCP_SERVICE_TOKEN must not contain whitespace.");
     else if (serviceToken === clientSecret || serviceToken === ownerPassword) {
       problems.push("MCP_SERVICE_TOKEN must differ from MCP_OAUTH_CLIENT_SECRET and MCP_OWNER_PASSWORD.");
     }
