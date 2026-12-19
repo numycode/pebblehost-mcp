@@ -7,6 +7,10 @@
 // changing the client secret or the owner password revokes all of them. Refresh tokens rotate: each
 // works once, and reusing one revokes every token descended from the same sign-in. That reuse
 // record is kept in memory, so it does not survive a restart.
+//
+// Optionally, MCP_SERVICE_TOKEN is a long random secret that /mcp also accepts as a Bearer token, for
+// an MCP client that can't do this sign-in, such as an agent whose OAuth callback URL changes on every
+// attempt. It skips the owner password, so treat it like the PebbleHost API key.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -54,6 +58,8 @@ export interface HttpConfig {
   ownerPassword: string;
   /** Proxies whose X-Forwarded-For is trusted (MCP_TRUST_PROXY): IPs, CIDR ranges, or "loopback". */
   trustProxy: string[];
+  /** Static Bearer token /mcp also accepts (MCP_SERVICE_TOKEN), or undefined when unset. */
+  serviceToken?: string;
 }
 
 export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig {
@@ -83,6 +89,15 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
       problems.push("MCP_PUBLIC_URL is not a valid URL.");
     }
   }
+  const serviceToken = env.MCP_SERVICE_TOKEN?.trim() || undefined;
+  if (serviceToken !== undefined) {
+    if (serviceToken.length < 32) problems.push("MCP_SERVICE_TOKEN must be at least 32 characters.");
+    // The SDK's bearer parser splits the Authorization header on spaces, so such a token could never match.
+    else if (/\s/.test(serviceToken)) problems.push("MCP_SERVICE_TOKEN must not contain whitespace.");
+    else if (serviceToken === clientSecret || serviceToken === ownerPassword) {
+      problems.push("MCP_SERVICE_TOKEN must differ from MCP_OAUTH_CLIENT_SECRET and MCP_OWNER_PASSWORD.");
+    }
+  }
   const trustProxy = (env.MCP_TRUST_PROXY ?? "").split(",").map((p) => p.trim()).filter(Boolean);
   for (const entry of trustProxy) {
     const [address, prefix, extra] = entry.split("/");
@@ -104,6 +119,7 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
     clientSecret,
     ownerPassword,
     trustProxy,
+    serviceToken,
   };
 }
 
@@ -419,8 +435,17 @@ export function createHttpApp(config: HttpConfig, client: PebbleHostClient, vps?
     res.type("text").send("ok");
   });
 
+  // Accepts the service token, when one is configured, before checking for an OAuth access token.
+  const verifier = {
+    verifyAccessToken: async (token: string): Promise<AuthInfo> => {
+      if (config.serviceToken && safeEqual(token, config.serviceToken)) {
+        return { token, clientId: "service-token", scopes: [], expiresAt: now() + 60, resource: config.mcpUrl };
+      }
+      return provider.verifyAccessToken(token);
+    },
+  };
   const auth = requireBearerAuth({
-    verifier: provider,
+    verifier,
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(config.mcpUrl),
     expectedResource: config.mcpUrl,
   });

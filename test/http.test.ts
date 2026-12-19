@@ -15,6 +15,7 @@ const CLIENT_ID = "claude-connector";
 // Has characters that RFC 6749 Basic auth form-urlencodes: "+", "/", "=", ":", "%", and a space.
 const CLIENT_SECRET = `${"s".repeat(32)}+/=: %a`;
 const PASSWORD = "correct horse battery";
+const SERVICE_TOKEN = "t".repeat(48);
 
 const panel = createServer((req, res) => {
   if (req.headers.authorization !== `Bearer ${PANEL_KEY}`) return void res.writeHead(401).end();
@@ -227,6 +228,41 @@ test("an access token from the flow runs PebbleHost tools over Streamable HTTP, 
   await client.close();
 });
 
+test("MCP_SERVICE_TOKEN must be long and differ from the other secrets", () => {
+  const env = { MCP_PUBLIC_URL: "https://mcp.example.com", MCP_OAUTH_CLIENT_ID: CLIENT_ID, MCP_OAUTH_CLIENT_SECRET: CLIENT_SECRET, MCP_OWNER_PASSWORD: PASSWORD };
+  assert.equal(loadHttpConfig(env).serviceToken, undefined);
+  assert.equal(loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: "  " }).serviceToken, undefined, "blank means unset");
+  assert.equal(loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: SERVICE_TOKEN }).serviceToken, SERVICE_TOKEN);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: "short" }), /at least 32/);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_SERVICE_TOKEN: `${"a".repeat(20)} ${"b".repeat(20)}` }), /whitespace/);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_OAUTH_CLIENT_SECRET: SERVICE_TOKEN, MCP_SERVICE_TOKEN: SERVICE_TOKEN }), /must differ/);
+  assert.throws(() => loadHttpConfig({ ...env, MCP_OWNER_PASSWORD: SERVICE_TOKEN, MCP_SERVICE_TOKEN: SERVICE_TOKEN }), /must differ/);
+});
+
+test("a configured service token runs tools, and is refused when it's wrong or unset", async () => {
+  const server = createServer();
+  const origin = await listen(server);
+  server.on("request", app(origin, { MCP_SERVICE_TOKEN: SERVICE_TOKEN }));
+  try {
+    const call = (origin_: string, bearer: string) =>
+      fetch(`${origin_}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${bearer}` }, body: "{}" });
+    assert.equal((await call(origin, `${SERVICE_TOKEN}x`)).status, 401, "a wrong token is refused");
+    assert.equal((await call(base, SERVICE_TOKEN)).status, 401, "a server without MCP_SERVICE_TOKEN refuses it");
+
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+      }),
+    );
+    const result = await client.callTool({ name: "read_file", arguments: { path: "server.properties" } });
+    assert.deepEqual(result.content, [{ type: "text", text: "motd=KetchupNet\n" }]);
+    await client.close();
+  } finally {
+    server.close();
+  }
+});
+
 test("Basic client auth is form-urlencoded per RFC 6749, and an unencoded secret also works", async () => {
   const exchange = { grant_type: "authorization_code", code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK };
   assert.match(formEncode(CLIENT_SECRET), /\+%25a$/, "the encoded secret has a space as +");
@@ -324,6 +360,6 @@ test("failed sign-ins are capped across all addresses, not only per address", as
 test("no secret or token appears in anything the server logged", () => {
   const all = logged.join("\n");
   assert.ok(logged.length > 0, "the 500 test logged something");
-  for (const secret of [CLIENT_SECRET, PASSWORD, PANEL_KEY, formEncode(CLIENT_SECRET)]) assert.ok(!all.includes(secret));
+  for (const secret of [CLIENT_SECRET, PASSWORD, PANEL_KEY, SERVICE_TOKEN, formEncode(CLIENT_SECRET)]) assert.ok(!all.includes(secret));
   assert.ok(!/Bearer|eyJ/.test(all), "no Authorization header or signed token");
 });
