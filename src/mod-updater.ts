@@ -22,6 +22,15 @@ const MAX_CONFIG_FILES = 200;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const MAX_CANDIDATES_TRIED = 5;
 const DONE = /Done \([\d.,]+s\)!/;
+/** A commit code that ends a version, as in Grim's 2.3.75-75ee45e. */
+const COMMIT = /-[0-9a-f]{7,40}(?=\+|$)/;
+
+/** Commit codes say nothing about order, so with byDate (builds known to be published later) they don't count. */
+function isLower(next: string, old: string, byDate: boolean): boolean {
+  if (byDate && COMMIT.test(next) && COMMIT.test(old)) return compareModVersions(next.replace(COMMIT, ""), old.replace(COMMIT, "")) < 0;
+  return compareModVersions(next, old) < 0;
+}
+
 // Only error-level lines and the raw lines after them: chat is INFO, and its lines start with a log prefix.
 const CRASH = /^\[[^\]]*\] \[[^\]]*\/(?:ERROR|FATAL)\](?: \([^)]*\))?:? (?:Incompatible mods? found|Some of your mods are incompatible|Failed to start the minecraft server|Encountered an unexpected exception)|^(?:---- Minecraft Crash Report|(?:\S+: )?Some of your mods are incompatible)/;
 const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
@@ -289,7 +298,7 @@ export class ModUpdater {
         if (mod.id !== old.id) skip(`its mod id is ${mod.id}, not ${old.id}`);
         else if (mod.environment === "client") skip("it is client-only");
         // A build for another Minecraft version may be replaced by a lower number; otherwise never.
-        else if (mod.version === old.version || (compareModVersions(mod.version, old.version) < 0 && isSemver(mod.version) && isSemver(old.version) && (source.type === "github" || source.gameVersions.includes(env.minecraft)))) skip(`its version ${mod.version} is not newer`);
+        else if (mod.version === old.version || (isLower(mod.version, old.version, source.type === "modrinth") && isSemver(mod.version) && isSemver(old.version) && (source.type === "github" || source.gameVersions.includes(env.minecraft)))) skip(`its version ${mod.version} is not newer`);
         else {
           // Only the server's own versions here; how mods fit each other is checked on the whole set.
           const own = Object.fromEntries(Object.entries(mod.depends).filter(([id]) => env.builtins.has(id)));

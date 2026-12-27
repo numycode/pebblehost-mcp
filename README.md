@@ -207,7 +207,7 @@ Only with `PEBBLEHOST_ENABLE_MOD_UPDATER=true`. It updates the jars in `mods/` o
 
 **Own mods.** `PEBBLEHOST_MOD_GITHUB_SOURCES=exchangelife=numycode/exchange-life` takes the mod with that id only from that repository's GitHub releases (never Modrinth): a `.jar` asset with a `sha256` digest whose `fabric.mod.json` has the same id. No tool can set or change this. A jar that neither Modrinth nor this setting knows is reported and never touched.
 
-**Candidates.** Fabric builds for the server's Minecraft version, pre-releases included, newer than installed, with a matching published hash, whose Minecraft, Loader, and Java requirements this server meets. Builds under 72 hours old get a warning instead of being held back.
+**Candidates.** Fabric builds for the server's Minecraft version, pre-releases included, newer than installed (for versions that differ only in a commit code, such as Grim's `2.3.75-75ee45e`, Modrinth's publish date decides), with a matching published hash, whose Minecraft, Loader, and Java requirements this server meets. Builds under 72 hours old get a warning instead of being held back.
 
 **Malware check.** Every new build is read as data, bundled jars included, and never run. A build with traces of known Minecraft malware (fractureiser, SkyRage, or fractureiser's way of hiding text) is refused, and so is every other build of that mod. The dry run's `malware_scan` also lists risky abilities that the installed build doesn't have, such as running programs, loading code or native libraries, or contacting a bare IP address. Those are warnings, since honest mods do these things too. New or well hidden malware can pass, and the jars already installed aren't judged, so a clean result is no proof.
 
