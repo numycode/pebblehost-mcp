@@ -304,20 +304,23 @@ export function isProtectedPath(path: string): boolean {
 /** Where plugin_update archives replaced and failed plugin jars, so they can be put back. */
 export const PLUGIN_ARCHIVE_DIR = "old-jars/plugins";
 
+/** Where the mod updater keeps replaced jars, config copies, and its journals. */
+export const MOD_ARCHIVE_DIR = "old-jars/mods";
+
 /**
- * True for the old-jars folder itself and anything in old-jars/plugins/, which only plugin_update
- * writes. No file tool creates, changes, moves, deletes, or restores anything there, so an archived
+ * True for the old-jars folder itself and anything in old-jars/plugins/ or old-jars/mods/, which
+ * only the plugin and mod updaters write. No file tool creates, changes, moves, deletes, or restores anything there, so an archived
  * jar is always where plugin_update left it.
  */
 export function isPluginArchivePath(path: string): boolean {
   const segments = normalizedSegments(path);
-  return segments[0] === "old-jars" && (segments.length === 1 || segments[1] === "plugins");
+  return segments[0] === "old-jars" && (segments.length === 1 || segments[1] === "plugins" || segments[1] === "mods");
 }
 
 /** Throws when a file change targets a path that could grant ranks or op, or the plugin jar archive. */
 export function checkWritablePath(path: string): void {
   if (isPluginArchivePath(path)) {
-    throw new Error(`Refused: ${path} is the old-jars folder or in ${PLUGIN_ARCHIVE_DIR}/, which only plugin_update writes.`);
+    throw new Error(`Refused: ${path} is the old-jars folder or in ${PLUGIN_ARCHIVE_DIR}/ or ${MOD_ARCHIVE_DIR}/, which only the updaters write.`);
   }
   if (isProtectedPath(path)) {
     throw new Error(
@@ -426,6 +429,8 @@ export function isSecretPath(path: string): boolean {
     exts.some((e) => e === "db" || e.startsWith("sqlite") || e.startsWith("h2")) ||
     joined === "plugins/luckperms/config.yml" ||
     joined === "plugins/authme/config.yml" ||
+    // The mod updater's config copies can hold tokens.
+    joined.startsWith(`${MOD_ARCHIVE_DIR}/`) ||
     (segments[0] === "plugins" && segments[1] === "bungeeguard")
   );
 }

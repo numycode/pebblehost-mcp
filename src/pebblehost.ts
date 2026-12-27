@@ -14,6 +14,7 @@ import {
   redactSecrets,
   restoreRedacted,
   PLUGIN_ARCHIVE_DIR,
+  MOD_ARCHIVE_DIR,
 } from "./guard.js";
 import { findPluginSource } from "./plugin-sources.js";
 import { maskedConfig, parseConfig, parseKey, planConfigChange, requireConfigPolicy, snapshotPath, verifyChange, type ConfigPolicy, type ConfigValue } from "./config-policy.js";
@@ -43,6 +44,16 @@ export interface Config {
    * the plugins in src/plugin-sources.ts from their pinned sources. Off by default.
    */
   enablePluginUpdater?: boolean;
+  /**
+   * PEBBLEHOST_ENABLE_MOD_UPDATER: register the Fabric mod updater tools (src/mod-updater.ts). Off by
+   * default.
+   */
+  enableModUpdater?: boolean;
+  /**
+   * PEBBLEHOST_MOD_GITHUB_SOURCES: mod id -> "owner/repo" for mods published only as GitHub releases.
+   * Only the environment sets this; no tool can.
+   */
+  modGithubSources?: Record<string, string>;
   /** PEBBLEHOST_PLUGIN_MIN_AGE_HOURS: how old a plugin release must be before it is offered. Default 72. */
   pluginMinAgeHours?: number;
 }
@@ -62,6 +73,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowJarsAndArchives: isTrue(env.PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES),
     disableDestructiveTools: isTrue(env.PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS),
     enablePluginUpdater: isTrue(env.PEBBLEHOST_ENABLE_PLUGIN_UPDATER),
+    enableModUpdater: isTrue(env.PEBBLEHOST_ENABLE_MOD_UPDATER),
+    modGithubSources: isTrue(env.PEBBLEHOST_ENABLE_MOD_UPDATER) ? githubSources(env.PEBBLEHOST_MOD_GITHUB_SOURCES) : undefined,
     // Only read when the updater is on, so a bad value never breaks startup without it.
     pluginMinAgeHours: isTrue(env.PEBBLEHOST_ENABLE_PLUGIN_UPDATER) ? minAgeHours(env.PEBBLEHOST_PLUGIN_MIN_AGE_HOURS) : undefined,
   };
@@ -77,6 +90,16 @@ function minAgeHours(value?: string): number {
 }
 
 export const DEFAULT_PLUGIN_MIN_AGE_HOURS = 72;
+
+function githubSources(value?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of value?.split(",").map((p) => p.trim()).filter(Boolean) ?? []) {
+    const m = /^([a-z][a-z0-9_-]{1,63})=([A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+)$/.exec(pair);
+    if (!m || Object.hasOwn(out, m[1])) throw new Error(`PEBBLEHOST_MOD_GITHUB_SOURCES must be modid=owner/repo pairs, one per mod, separated by commas, not "${pair}".`);
+    out[m[1]] = m[2];
+  }
+  return out;
+}
 
 const isTrue = (value?: string) => ["1", "true", "yes"].includes(value?.trim().toLowerCase() ?? "");
 
@@ -339,6 +362,63 @@ export class PebbleHostClient {
     await this.signedUpload(server, jar, bytes, "plugins");
   }
 
+  /** Whether PEBBLEHOST_ENABLE_MOD_UPDATER is set. */
+  get modUpdaterEnabled(): boolean {
+    return this.config.enableModUpdater === true;
+  }
+
+  get modGithubSources(): Record<string, string> {
+    return this.config.modGithubSources ?? {};
+  }
+
+  // For the mod updater only (src/mod-updater.ts), with its own narrower path rules.
+
+  /** Downloads a jar in mods/, a config file, a world's mod data file, or an archived copy. */
+  async modsDownload(server: string, path: string, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+    checkModsPath(path, "read");
+    const { attributes } = await this.request<{ attributes: { url: string } }>("GET", this.filesPath(server, "download", { file_path: path }));
+    const res = await fetch(attributes.url, { headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(5 * 60_000) });
+    if (!res.ok) throw new Error(`Downloading ${path} failed: ${describeError(res.status, await res.text())}`);
+    return readCapped(res, maxBytes, path);
+  }
+
+  /** logs/latest.log, server.properties, or a journal; never returned to a client as is. */
+  async modsReadText(server: string, path: string): Promise<string> {
+    if (path !== LATEST_LOG && path !== "server.properties" && !path.startsWith(`${MOD_ARCHIVE_DIR}/`)) checkModsPath(path, "read");
+    return this.readText(server, safePath(path));
+  }
+
+  /** Writes a file into old-jars/mods/, config/, or restores a mod data file. */
+  async modsUpload(server: string, path: string, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+    checkModsPath(path, "write");
+    const { dir, name } = splitPath(path);
+    await this.signedUpload(server, name, bytes, dir);
+  }
+
+  async modsWriteJournal(server: string, path: string, content: string): Promise<void> {
+    if (!path.startsWith(`${MOD_ARCHIVE_DIR}/`) || !path.endsWith("/journal.json")) throw new Error(`Refused: ${path} is not a mod updater journal.`);
+    await this.writeText(server, safePath(path), content);
+  }
+
+  /** Creates one folder in old-jars/, old-jars/mods/, or config/. */
+  async modsCreateFolder(server: string, path: string): Promise<void> {
+    const { dir, name } = splitPath(path);
+    if (path !== "old-jars" && path !== MOD_ARCHIVE_DIR && !path.startsWith(`${MOD_ARCHIVE_DIR}/`)) throw new Error(`Refused: the mod updater can't create ${path}.`);
+    await this.request("POST", this.filesPath(server, "create-folder"), { root: `/${dir}`, name });
+  }
+
+  /** Moves jars between mods/ and old-jars/mods/STAMP/{new,old,failed}/, all in one request. */
+  async modsMove(server: string, moves: Array<{ from: string; to: string }>): Promise<void> {
+    const live = (p: string) => /^mods\/[^/]+\.jar$/i.test(p);
+    const stored = (p: string) => p.startsWith(`${MOD_ARCHIVE_DIR}/`) && /^[^/]+\/(?:new|old|failed)\/[^/]+\.jar$/i.test(p.slice(MOD_ARCHIVE_DIR.length + 1));
+    for (const { from, to } of moves) {
+      safePath(from);
+      safePath(to);
+      if (!((live(from) && stored(to)) || (stored(from) && live(to)))) throw new Error(`Refused: the mod updater only moves jars between mods/ and ${MOD_ARCHIVE_DIR}/, not ${from} to ${to}.`);
+    }
+    await this.request("PUT", this.filesPath(server, "rename"), { root: "/", files: moves });
+  }
+
   /** Whether PEBBLEHOST_DISABLE_DESTRUCTIVE_TOOLS is set. */
   get destructiveToolsDisabled(): boolean {
     return this.config.disableDestructiveTools === true;
@@ -383,7 +463,7 @@ export class PebbleHostClient {
     rawBody?: string,
   ): Promise<string> {
     const contentType = rawBody !== undefined ? "text/plain" : body !== undefined ? "application/json" : undefined;
-    const res = await fetch(`${this.config.panelUrl}${path}`, {
+    const request = () => fetch(`${this.config.panelUrl}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${this.config.apiKey}`,
@@ -395,6 +475,13 @@ export class PebbleHostClient {
       // A hung request would hold the console lock, so every request has a deadline.
       signal: AbortSignal.timeout(5 * 60_000),
     });
+    let res = await request();
+    // Rate limited means not done, so it is safe to send again; the mod updater makes many calls in a row.
+    for (let retry = 0; res.status === 429 && retry < 3; retry++) {
+      await res.body?.cancel();
+      await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get("retry-after") ?? 5), 60) * 1000));
+      res = await request();
+    }
     const text = await res.text();
     if (!res.ok) throw new Error(`PebbleHost API ${method} ${path} failed: ${describeError(res.status, text)}`);
     return text;
@@ -1121,6 +1208,18 @@ function checkPullUrl(raw: string) {
       ? !host.includes(".") || /\.(localhost|local|internal|home\.arpa)$/.test(host)
       : PRIVATE_ADDRESSES.check(host, family === 4 ? "ipv4" : "ipv6");
   if (blocked) throw new Error(`Refusing to download from ${url.hostname}: only public internet addresses are allowed.`);
+}
+
+/** The paths the mod updater may read or write as files. */
+function checkModsPath(path: string, access: "read" | "write"): void {
+  safePath(path);
+  const ok =
+    path.startsWith(`${MOD_ARCHIVE_DIR}/`) ||
+    path.startsWith("config/") ||
+    // <world>/exchangelife.json
+    /^[^/]+\/exchangelife\.json$/.test(path) ||
+    (access === "read" && /^(mods\/[^/]+\.jar|logs\/[^/]+\.log\.gz)$/i.test(path));
+  if (!ok || /[\\\u0000-\u001f]/.test(path)) throw new Error(`Refused: the mod updater can't ${access} ${path}.`);
 }
 
 /** Splits "plugins/x.zip" into { dir: "plugins", name: "x.zip" }; a file at the root has dir "". */

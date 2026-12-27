@@ -27,7 +27,7 @@ const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
 /** A version name that marks a test build, whatever channel it was published in. */
 const PRE_RELEASE = /(^|[^a-z])(alpha|beta|snapshot|pre|preview|rc|dev|nightly)([^a-z]|$)/i;
 
-type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 const MC_TAG = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
 
@@ -36,7 +36,7 @@ const MC_TAG = /\(MC: (\d+\.\d+(?:\.\d+)?)\)/;
  * message must start right after it, so a plugin's line (which has a "[Plugin]" tag after the
  * colon) never matches.
  */
-const SERVER_PREFIX = String.raw`^(?:\[[^\]]*\]\s*)+:\s*`;
+export const SERVER_PREFIX = String.raw`^(?:\[[^\]]*\]\s*)+:\s*`;
 
 /**
  * The Minecraft version from Paper's `version` command output. Only a line whose message starts
@@ -86,12 +86,13 @@ function checkSourceUrl(raw: string, hosts: readonly string[]): URL {
 }
 
 /** GETs a URL from the allowlist, following redirects only to hosts on the same allowlist. */
-export async function fetchAllowed(fetchImpl: Fetch, raw: string, hosts: readonly string[], maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+export async function fetchAllowed(fetchImpl: Fetch, raw: string, hosts: readonly string[], maxBytes: number, post?: unknown): Promise<Uint8Array<ArrayBuffer>> {
   let url = checkSourceUrl(raw, hosts);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await fetchImpl(url.href, {
       redirect: "manual",
-      headers: { "User-Agent": USER_AGENT },
+      ...(post === undefined ? {} : { method: "POST", body: JSON.stringify(post) }),
+      headers: { "User-Agent": USER_AGENT, ...(post === undefined ? {} : { "Content-Type": "application/json" }) },
       signal: AbortSignal.timeout(2 * 60_000),
     });
     if (res.status >= 300 && res.status < 400) {
@@ -122,7 +123,7 @@ export interface PluginDescriptor {
   prefix?: string;
 }
 
-interface ZipEntry {
+export interface ZipEntry {
   flags: number;
   method: number;
   compressedSize: number;
@@ -132,7 +133,7 @@ interface ZipEntry {
 
 const DESCRIPTORS = ["paper-plugin.yml", "plugin.yml"];
 
-function zipEntries(buf: Buffer): Map<string, ZipEntry> {
+export function zipEntries(buf: Buffer): Map<string, ZipEntry> {
   const notZip = new Error("not a valid zip file");
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
@@ -153,7 +154,7 @@ function zipEntries(buf: Buffer): Map<string, ZipEntry> {
     if (p + 46 > eocd || buf.readUInt32LE(p) !== 0x02014b50) throw notZip;
     const nameLength = buf.readUInt16LE(p + 28);
     const name = buf.toString("utf8", p + 46, p + 46 + nameLength);
-    if (DESCRIPTORS.includes(name) && entries.has(name)) throw new Error(`it has ${name} twice`);
+    if ((DESCRIPTORS.includes(name) || name === "fabric.mod.json") && entries.has(name)) throw new Error(`it has ${name} twice`);
     entries.set(name, {
       flags: buf.readUInt16LE(p + 8),
       method: buf.readUInt16LE(p + 10),
@@ -166,17 +167,17 @@ function zipEntries(buf: Buffer): Map<string, ZipEntry> {
   return entries;
 }
 
-function readZipEntry(buf: Buffer, e: ZipEntry, name: string): Buffer {
+export function readZipEntry(buf: Buffer, e: ZipEntry, name: string, max = 1024 * 1024): Buffer {
   if (e.flags & 1) throw new Error(`${name} is encrypted`);
   const p = e.offset;
   if (p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) throw new Error("not a valid zip file");
   const start = p + 30 + buf.readUInt16LE(p + 26) + buf.readUInt16LE(p + 28);
   const end = start + e.compressedSize;
-  if (end > buf.length || e.size > 1024 * 1024) throw new Error(`${name} is damaged or too large`);
+  if (end > buf.length || e.size > max) throw new Error(`${name} is damaged or too large`);
   const data = buf.subarray(start, end);
   let out: Buffer;
   if (e.method === 0) out = data;
-  else if (e.method === 8) out = inflateRawSync(data, { maxOutputLength: 1024 * 1024 });
+  else if (e.method === 8) out = inflateRawSync(data, { maxOutputLength: max });
   else throw new Error(`${name} uses an unsupported compression method`);
   if (out.length !== e.size) throw new Error(`${name} is damaged`);
   return out;
@@ -875,20 +876,6 @@ export class PluginUpdater {
       .catch(() => undefined);
   }
 
-  /** Players online from the `list` command, or undefined when it can't be read. */
-  private async onlinePlayers(server: string): Promise<number | undefined> {
-    try {
-      const { lines } = await this.client.runConsoleCommand(server, "list", { waitMs: this.consoleWaitMs ?? 2000, maxLines: 50 });
-      // Only the server's own reply counts (the message right after its log prefix), never a chat
-      // line repeating it; replies that disagree mean the count is unknown.
-      const reply = new RegExp(`${SERVER_PREFIX}There are (\\d+)(?: of a max of |\\/)\\d+ players online`, "i");
-      const counts = new Set(lines.map((l) => reply.exec(cleanConsoleLine(l))?.[1]).filter((c): c is string => c !== undefined));
-      return counts.size === 1 ? Number([...counts][0]) : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   /**
    * Decides whether a restart may happen now. The log baseline is read first, so the only call
    * between the 0-player check and the restart request is the request itself. Without a baseline
@@ -919,7 +906,7 @@ export class PluginUpdater {
     }
     const baseline = await this.client.updaterReadText(server, LOG).catch(() => undefined);
     if (baseline === undefined) return { refused: "logs/latest.log could not be read first, so a new boot could not be told from the last one" };
-    const players = await this.onlinePlayers(server);
+    const players = await onlinePlayers(this.client, server, this.consoleWaitMs);
     if (players !== 0) return { refused: players === undefined ? "could not confirm that no players are online" : `${players} player(s) online` };
     return { baseline };
   }
@@ -1071,6 +1058,20 @@ export class PluginUpdater {
       }
     }
     return "Restarted with 0 players online; some plugins failed to enable, were rolled back, and the server was restarted once more.";
+  }
+}
+
+/** Players online from the `list` command, or undefined when it can't be read. */
+export async function onlinePlayers(client: PebbleHostClient, server: string, waitMs = 2000): Promise<number | undefined> {
+  try {
+    const { lines } = await client.runConsoleCommand(server, "list", { waitMs, maxLines: 50 });
+    // Only the server's own reply counts (the message right after its log prefix), never a chat
+    // line repeating it; replies that disagree mean the count is unknown.
+    const reply = new RegExp(`${SERVER_PREFIX}There are (\\d+)(?: of a max of |\\/)\\d+ players online`, "i");
+    const counts = new Set(lines.map((l) => reply.exec(cleanConsoleLine(l))?.[1]).filter((c): c is string => c !== undefined));
+    return counts.size === 1 ? Number([...counts][0]) : undefined;
+  } catch {
+    return undefined;
   }
 }
 
