@@ -10,6 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { compareModVersions, matches, readMod, resolveMods } from "../src/fabric.js";
 import { ModUpdater, readFabricLog } from "../src/mod-updater.js";
 import { newRisks, scanJar } from "../src/mod-scan.js";
+import { onlinePlayers } from "../src/plugin-updater.js";
 import { loadConfig, PebbleHostClient } from "../src/pebblehost.js";
 import { createMcpServer } from "../src/server.js";
 import { zipOf } from "./zip.js";
@@ -305,6 +306,18 @@ test("a set is checked across depends, breaks, conflicts, duplicates, and bundle
 test("the mod list is read from Fabric's log, bundled entries included", () => {
   const log = readFabricLog("[1] [main/INFO]: Loading Minecraft 26.4 with Fabric Loader 0.20.1\n[1] [main/INFO]: Loading 3 mods:\n\t- aa 1.0\n\t   |-- bb 2.0\n\t    \\-- cc 3.0\n[1] [main/INFO]: <x> \t- dd 4\n");
   assert.deepEqual([log.minecraft, log.loader, [...log.mods]], ["26.4", "0.20.1", [["aa", "1.0"], ["bb", "2.0"], ["cc", "3.0"]]]);
+});
+
+// Player count
+
+test("the player count is read from Fabric 26.4's reply, never from chat", async () => {
+  const count = (...lines: string[]) => onlinePlayers({ runConsoleCommand: async () => ({ lines, source: "console" }) } as any, "5f1680e2");
+  const real = "[18:45:15] [Server thread/INFO]: System chat: There are 0 of a max of 20 players online: ";
+  assert.equal(await count(real), 0);
+  assert.equal(await count(real.replace("System chat: ", "")), 0);
+  const says = (who: string) => real.replace("System chat: ", who);
+  assert.equal(await count(says("<Steve> "), says("<Steve> System chat: "), says("System chat: <Steve> "), says("System chat: * Steve ")), undefined);
+  assert.equal(await count(real, real.replace("are 0", "are 1")), undefined, "replies that disagree");
 });
 
 // Malware check

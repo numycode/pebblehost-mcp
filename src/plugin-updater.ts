@@ -1066,8 +1066,8 @@ export async function onlinePlayers(client: PebbleHostClient, server: string, wa
   try {
     const { lines } = await client.runConsoleCommand(server, "list", { waitMs, maxLines: 50 });
     // Only the server's own reply counts (the message right after its log prefix), never a chat
-    // line repeating it; replies that disagree mean the count is unknown.
-    const reply = new RegExp(`${SERVER_PREFIX}There are (\\d+)(?: of a max of |\\/)\\d+ players online`, "i");
+    // line repeating it. Fabric on 26.4 logs it as "System chat: There are ...". Replies that disagree mean the count is unknown.
+    const reply = new RegExp(`${SERVER_PREFIX}(?:System chat: )?There are (\\d+)(?: of a max of |\\/)\\d+ players online`, "i");
     const counts = new Set(lines.map((l) => reply.exec(cleanConsoleLine(l))?.[1]).filter((c): c is string => c !== undefined));
     return counts.size === 1 ? Number([...counts][0]) : undefined;
   } catch {
