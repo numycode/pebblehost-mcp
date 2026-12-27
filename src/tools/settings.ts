@@ -97,6 +97,7 @@ export function registerSettingsTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, version_id }) => {
       const id = client.resolveServer(arg);
+      client.checkPowerFree(id);
       const result = await client.installProjectVersion(id, version_id);
       return text({ message: `Installing version ${version_id}. Check read_console or get_startup_settings.`, result });
     },

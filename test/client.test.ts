@@ -7,11 +7,11 @@ import { WebSocketServer } from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHash } from "node:crypto";
-import { deflateRawSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import { entryKind, loadConfig, ownCommandLines, PebbleHostClient } from "../src/pebblehost.js";
 import { fetchAllowed, PluginUpdater, SOURCE_HOSTS, versionFromVersionCommand, versionsFromLog } from "../src/plugin-updater.js";
 import { createMcpServer } from "../src/server.js";
+import { zipOf } from "./zip.js";
 
 const UUID = "5f1680e2-5833-4826-9028-ff14ce38812a";
 const KEY = "test-key";
@@ -809,42 +809,6 @@ const STAMP = "2026-12-04T12-00-00-000Z";
 const OLD = "2026-11-01T00:00:00Z";
 const MC = "26.3";
 const LP_VERSIONS = "https://api.modrinth.com/v2/project/Vebnzrzj/version";
-
-/** A jar: a zip with deflated entries, such as { "plugin.yml": "name: X\nversion: 1.0\n" }. */
-function zipOf(entries: Record<string, string>): Buffer {
-  const parts: Buffer[] = [];
-  const central: Buffer[] = [];
-  let offset = 0;
-  for (const [name, text] of Object.entries(entries)) {
-    const raw = Buffer.from(text);
-    const data = deflateRawSync(raw);
-    const n = Buffer.from(name);
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(8, 8);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(raw.length, 22);
-    local.writeUInt16LE(n.length, 26);
-    const entry = Buffer.alloc(46);
-    entry.writeUInt32LE(0x02014b50, 0);
-    entry.writeUInt16LE(8, 10);
-    entry.writeUInt32LE(data.length, 20);
-    entry.writeUInt32LE(raw.length, 24);
-    entry.writeUInt16LE(n.length, 28);
-    entry.writeUInt32LE(offset, 42);
-    parts.push(local, n, data);
-    central.push(entry, n);
-    offset += 30 + n.length + data.length;
-  }
-  const cd = Buffer.concat(central);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(central.length / 2, 8);
-  end.writeUInt16LE(central.length / 2, 10);
-  end.writeUInt32LE(cd.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...parts, cd, end]);
-}
 
 const pluginJar = (name: string, version: string, extra = "") => zipOf({ "plugin.yml": `name: ${name}\nversion: ${version}\nmain: x.Main\n${extra}`, "x/Main.class": "code" });
 const sha = (type: string, b: Buffer) => createHash(type).update(b).digest("hex");

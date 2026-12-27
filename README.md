@@ -193,6 +193,36 @@ Each result has the old and new version, source, hash checked, upload check, arc
 
 No file tool can change anything in `old-jars/plugins/`: writing, editing, moving into or out of, deleting, restoring, creating folders, uploading, downloading into, and compressing are all refused there; the `old-jars` folder itself can't be moved or deleted, and archives can't be created directly in it. Listing, reading, and download links still work. These guards apply whether or not `PEBBLEHOST_ENABLE_PLUGIN_UPDATER` is set. Archived jars can be moved back by the owner in the panel. The archive folder is never cleaned up automatically.
 
+### Fabric mod updater
+
+Only with `PEBBLEHOST_ENABLE_MOD_UPDATER=true`. It updates the jars in `mods/` of a Fabric server. There is no list of mods in the code: each jar is hashed and looked up on Modrinth, so a mod added from Modrinth later just works.
+
+| Tool | What it does |
+| --- | --- |
+| `mod_updates_check` | Read-only. Newer builds for the server's Minecraft version, with channel, age, changelog, and major-version flags; skipped jars; why builds were rejected; the last update. |
+| `mod_update_all` | **Destructive with `plan`.** Updates every mod that has a newer build. |
+| `mod_update` | **Destructive with `plan`.** Updates the named mod ids (`mods`). |
+| `mod_rollback` | **Destructive.** Undoes the last update, or finishes an interrupted one. `restore_exchangelife_data` also restores `exchangelife.json`, which undoes lives gained or lost since. |
+| `mod_update_status` | Read-only. The running or last update or rollback. |
+
+**Own mods.** `PEBBLEHOST_MOD_GITHUB_SOURCES=exchangelife=numycode/exchange-life` takes the mod with that id only from that repository's GitHub releases (never Modrinth): a `.jar` asset with a `sha256` digest whose `fabric.mod.json` has the same id. No tool can set or change this. A jar that neither Modrinth nor this setting knows is reported and never touched.
+
+**Candidates.** Fabric builds for the server's Minecraft version, pre-releases included, newer than installed, with a matching published hash, whose Minecraft, Loader, and Java requirements this server meets. Builds under 72 hours old get a warning instead of being held back.
+
+**Malware check.** Every new build is read as data, bundled jars included, and never run. A build with traces of known Minecraft malware (fractureiser, SkyRage, or fractureiser's way of hiding text) is refused, and so is every other build of that mod. The dry run's `malware_scan` also lists risky abilities that the installed build doesn't have, such as running programs, loading code or native libraries, or contacting a bare IP address. Those are warnings, since honest mods do these things too. New or well hidden malware can pass, and the jars already installed aren't judged, so a clean result is no proof.
+
+**Dry run, then apply.** Call `mod_update_all` or `mod_update` without `plan` to see exactly which jars change. The whole set is checked with each `fabric.mod.json`'s `depends`, `breaks`, and `conflicts`, bundled jars included; a set that doesn't resolve is refused. Calling again with the returned `plan` applies exactly that set:
+
+1. The server must be running with 0 players. Before a major update or any own-mod update, a backup is taken and awaited.
+2. The new jars are uploaded to `old-jars/mods/<time>/new/` and verified, and a journal is written there.
+3. The server is stopped. The mods' `config/` entries (named after the mod id or Modrinth slug) and `<world>/exchangelife.json` are copied to `before/`.
+4. Old jars move to `old/` and new ones into `mods/` in one rename request. The server is started, and the log must show `Done` and every mod with its new version.
+5. On a crash, hang, or missing mod, the old jars, configs, and `exchangelife.json` are put back and the server is started again. `exchangelife.json` is left alone if a player joined in between. A hung start may be killed.
+
+Nothing is deleted, and apart from `exchangelife.json` the world is never touched. If the MCP process or connection dies partway, the journal stays unfinished: further updates are refused until `mod_rollback`. An apply that takes more than 4 minutes carries on by itself; follow it with `mod_update_status`. No file tool can read or write `old-jars/mods/`.
+
+Limits: a config file named unlike its mod isn't saved; config that controls ranks (LuckPerms) or may hold secrets is never copied or rolled back, and the result lists it; client-only jars are left alone; bundled mods are checked less closely than Loader does, so an unusual case shows up only in the boot check; `set_power`, `kill_server`, `restore_backup`, and the server software install refuse while an update or rollback runs, but the panel itself can't be stopped from starting the server; an update waits up to 11 minutes for the server to stop; clean `old-jars/mods/` up in the panel from time to time.
+
 ### Backups
 
 | Tool | What it does |

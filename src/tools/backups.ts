@@ -103,6 +103,7 @@ export function registerBackupTools({ server, client }: ToolContext) {
           `Restoring backup ${backup} has a restore fee (${JSON.stringify(found.restore_fee)}). Ask the user, then call again with accept_restore_fee: true.`,
         );
       }
+      client.checkPowerFree(id);
       await client.restoreBackup(id, found.uuid);
       return text(`Restore of backup ${found.name ?? found.uuid} started. Check list_backups and get_server_status.`);
     },
