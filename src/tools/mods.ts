@@ -1,7 +1,7 @@
 // Fabric mod updater: only with PEBBLEHOST_ENABLE_MOD_UPDATER.
 import { z } from "zod";
 import { ModUpdater } from "../mod-updater.js";
-import type { PebbleHostClient } from "../pebblehost.js";
+import { serverKey, type PebbleHostClient } from "../pebblehost.js";
 import { DESTRUCTIVE, serverArg, text, type ToolContext } from "./shared.js";
 
 /** MCP clients give up on long calls, so after this the work carries on and mod_update_status reports it. */
@@ -11,10 +11,10 @@ const WAIT_MS = 4 * 60_000;
 const updaters = new WeakMap<PebbleHostClient, ModUpdater>();
 
 async function finishOrReport(updater: ModUpdater, server: string, what: string, work: () => Promise<unknown>) {
-  const busy = updater.runs.get(server);
+  const busy = updater.runs.get(serverKey(server));
   if (busy?.running) throw new Error(`${busy.what} is still running; call mod_update_status.`);
   const run: NonNullable<typeof busy> = { what, running: true };
-  updater.runs.set(server, run);
+  updater.runs.set(serverKey(server), run);
   const done = work()
     .then((result) => (run.result = result))
     .catch((err: Error) => {
@@ -103,7 +103,7 @@ export function registerModUpdaterTools({ server, client }: ToolContext) {
     },
     async ({ server: arg }) => {
       const s = client.resolveServer(arg);
-      return text({ this_process: u.runs.get(s) ?? null, ...(await u.lastUpdate(s)) });
+      return text({ this_process: u.runs.get(serverKey(s)) ?? null, ...(await u.lastUpdate(s)) });
     },
   );
 }

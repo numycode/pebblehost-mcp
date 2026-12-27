@@ -11,6 +11,8 @@ import {
   checkWritablePath,
   isCodeFolder,
   isPluginArchivePath,
+  isProtectedPath,
+  isSecretPath,
   normalizedSegments,
   REDACTED,
   redactSecrets,
@@ -104,6 +106,9 @@ function githubSources(value?: string): Record<string, string> {
 }
 
 const isTrue = (value?: string) => ["1", "true", "yes"].includes(value?.trim().toLowerCase() ?? "");
+
+/** The same key for a server's short identifier and its full UUID. */
+export const serverKey = (server: string) => server.toLowerCase().slice(0, 8);
 
 /** True when a and b name the same server: equal, or one is the 8-character identifier that prefixes the other's UUID. */
 function sameServer(a: string, b: string): boolean {
@@ -235,7 +240,7 @@ export class PebbleHostClient {
    */
   async withConsoleLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
     // The 8-character identifier prefixes the UUID, so both name the same queue.
-    return runQueued(this.consoleQueues, server.toLowerCase().slice(0, 8), fn);
+    return runQueued(this.consoleQueues, serverKey(server), fn);
   }
 
   /**
@@ -281,7 +286,7 @@ export class PebbleHostClient {
 
   /** While a mod update or rollback runs, the power tools refuse: a start mid-swap would load half a set. */
   async holdingPower<T>(server: string, fn: () => Promise<T>): Promise<T> {
-    const key = server.toLowerCase().slice(0, 8);
+    const key = serverKey(server);
     this.heldPower.add(key);
     try {
       return await fn();
@@ -291,12 +296,12 @@ export class PebbleHostClient {
   }
 
   checkPowerFree(server: string): void {
-    if (this.heldPower.has(server.toLowerCase().slice(0, 8))) throw new Error("Refused: a mod update or rollback is running; call mod_update_status.");
+    if (this.heldPower.has(serverKey(server))) throw new Error("Refused: a mod update or rollback is running; call mod_update_status.");
   }
 
   /** Runs fn when no other plugin or mod update on this server is running; the lock is released however fn ends. */
   async withPluginLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
-    return runQueued(this.pluginQueues, server.toLowerCase().slice(0, 8), fn);
+    return runQueued(this.pluginQueues, serverKey(server), fn);
   }
 
   /** Per server, unresolved plugin_update recoveries: jar -> the archive holding its old jar. */
@@ -307,7 +312,7 @@ export class PebbleHostClient {
    * process, so a later call (from any session) still refuses to restart until each is resolved.
    */
   pluginRecoveriesFor(server: string): Map<string, string> {
-    const key = server.toLowerCase().slice(0, 8);
+    const key = serverKey(server);
     let m = this.pluginRecoveries.get(key);
     if (!m) this.pluginRecoveries.set(key, (m = new Map()));
     return m;
@@ -415,7 +420,7 @@ export class PebbleHostClient {
   }
 
   async modsWriteJournal(server: string, path: string, content: string): Promise<void> {
-    if (!path.startsWith(`${MOD_ARCHIVE_DIR}/`) || !path.endsWith("/journal.json")) throw new Error(`Refused: ${path} is not a mod updater journal.`);
+    if (!path.startsWith(`${MOD_ARCHIVE_DIR}/`) || !/\/(?:spare-)?journal\.json$/.test(path)) throw new Error(`Refused: ${path} is not a mod updater journal.`);
     await this.writeText(server, safePath(path), content);
   }
 
@@ -613,7 +618,7 @@ export class PebbleHostClient {
   ): Promise<{ path: string; key: string; old_value: ConfigValue; new_value: ConfigValue; snapshot: string }> {
     const policy = requireConfigPolicy(path);
     checkWritablePath(policy.path);
-    return runQueued(this.configQueues, `${server.toLowerCase().slice(0, 8)}/${policy.path}`, () => this.configSetLocked(server, policy, key, value));
+    return runQueued(this.configQueues, `${serverKey(server)}/${policy.path}`, () => this.configSetLocked(server, policy, key, value));
   }
 
   private async configSetLocked(server: string, policy: ConfigPolicy, key: string, value: unknown) {
@@ -1242,6 +1247,8 @@ function checkPullUrl(raw: string) {
 /** The paths the mod updater may read or write as files. */
 function checkModsPath(path: string, access: "read" | "write"): void {
   safePath(path);
+  // Ranks and secrets stay out of reach here too: a rollback could bring a removed rank back.
+  if (path.startsWith("config/") && (isProtectedPath(path) || isSecretPath(path))) throw new Error(`Refused: the mod updater can't ${access} ${path}, which controls ranks or may hold secrets.`);
   const ok =
     path.startsWith(`${MOD_ARCHIVE_DIR}/`) ||
     path.startsWith("config/") ||

@@ -42,7 +42,7 @@ let players = 0;
 let backupSucceeds = true;
 let renames = 0;
 /** What the next starts do; "ok" once the list is used up. */
-let boots: Array<"ok" | "crash" | "hang" | "lose-mod" | "done-crash"> = [];
+let boots: Array<"ok" | "crash" | "hang" | "lose-mod" | "done-crash" | "chat"> = [];
 /** Return true to make a rename request fail after moving only its first file. */
 let breakRename: ((n: number) => boolean) | undefined;
 /** How many of the next panel calls answer 429. */
@@ -65,7 +65,8 @@ function start() {
   if (boot === "lose-mod") mods.pop();
   const lines = [`[12:00:00] [main/INFO]: Loading Minecraft ${MC} with Fabric Loader 0.20.1`];
   lines.push(`[12:00:00] [main/INFO]: Loading ${mods.length + 2} mods:`, "\t- java 25", `\t- minecraft ${MC}`, ...mods.map((m) => `\t- ${m.id} ${m.version}`));
-  if (boot === "ok" || boot === "lose-mod" || boot === "done-crash") lines.push('[12:00:09] [Server thread/INFO]: Done (9.1s)! For help, type "help"');
+  if (boot === "ok" || boot === "lose-mod" || boot === "done-crash" || boot === "chat") lines.push('[12:00:09] [Server thread/INFO]: Done (9.1s)! For help, type "help"');
+  if (boot === "chat") for (const said of ["Encountered an unexpected exception", "---- Minecraft Crash Report ----", "[12:00:10] [main/ERROR]: Incompatible mods found!"]) lines.push(`[12:00:10] [Server thread/INFO]: <p> ${said}`);
   if (boot === "done-crash") lines.push("[12:00:10] [Server thread/ERROR]: Encountered an unexpected exception");
   if (boot === "crash") lines.push("[12:00:01] [main/ERROR]: Incompatible mods found!");
   power = boot === "crash" ? "offline" : boot === "hang" ? "starting" : "running";
@@ -509,6 +510,57 @@ test("power is held while an update runs", async () => {
   for (const r of results) assert.match(JSON.stringify(r), /update or rollback is running/);
   assert.deepEqual(powers, ["stop", "start"]);
   client.checkPowerFree("5f1680e2");
+  // The short identifier and the full UUID are one server.
+  await client.holdingPower("5F1680E2-0000-4000-8000-000000000000", async () => assert.throws(() => client.checkPowerFree("5f1680e2")));
+});
+
+test("chat that quotes a crash can't roll a healthy update back", async () => {
+  boots = ["chat"];
+  assert.match((await apply()).result, /^Updated/);
+  assert.deepEqual(powers, ["stop", "start"]);
+});
+
+test("a journal cut short is read from its spare copy", async () => {
+  await apply();
+  for (const damaged of ["", '{"stamp": "2026']) {
+    put(`${DIR}/journal.json`, damaged);
+    assert.equal(((await updater().lastUpdate("5f1680e2")).last_update as { status: string }).status, "done");
+  }
+  assert.match(((await updater().rollback("5f1680e2", false)) as { result: string }).result, /^Rolled back/);
+  assert.deepEqual(modsNow(), OLD_MODS);
+});
+
+test("rank and secret files are never saved or rolled back, and the dry run says so", async () => {
+  const [old, next] = [jar("luckperms", "5.0.0"), jar("luckperms", "5.1.0")];
+  put("mods/luckperms.jar", old);
+  put("config/luckperms/luckperms-h2.mv.db", "ranks");
+  put("config/fabric-api/secret.txt", "s");
+  power = "running";
+  start();
+  powers = [];
+  modrinth.push({ project: "luckperms", id: "lp1", version: "5.0.0", date: "2026-10-01T00:00:00Z", bytes: old }, { project: "luckperms", id: "lp2", version: "5.1.0", date: "2026-12-01T00:00:00Z", bytes: next });
+  const dry = (await updater().update("5f1680e2", ["luckperms"])) as Record<string, any>;
+  assert.match(dry.changes[0].warnings.join(), /controls ranks/);
+  assert.equal(dry.changes[0].source, "https://modrinth.com/mod/luckperms (project luckperms)");
+  assert.equal(dry.backup_first, true);
+  assert.deepEqual((await apply()).not_saved, ["config/luckperms", "config/fabric-api/secret.txt"]);
+  put("config/luckperms/luckperms-h2.mv.db", "a rank was removed since");
+  assert.match(((await updater().rollback("5f1680e2", false)) as { result: string }).result, /Never saved.*config\/luckperms/);
+  assert.equal(read("config/luckperms/luckperms-h2.mv.db"), "a rank was removed since");
+  assert.ok(![...files.keys()].some((p) => p.startsWith(DIR) && /luckperms-h2|secret/.test(p)));
+  await assert.rejects(client.modsUpload("5f1680e2", "config/luckperms/x.conf", new Uint8Array(1)), /controls ranks/);
+});
+
+test("mod_update_status finds a run by the short identifier or the full UUID", async () => {
+  const all = new PebbleHostClient(loadConfig({ ...env(), PEBBLEHOST_ALLOW_ALL_SERVERS: "true" }));
+  all.updaterList = async () => [];
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(all).connect(b);
+  const mcp = new Client({ name: "t", version: "0" });
+  await mcp.connect(a);
+  await mcp.callTool({ name: "mod_rollback", arguments: { server: "5f1680e2" } });
+  const status = await mcp.callTool({ name: "mod_update_status", arguments: { server: "5F1680E2-0000-4000-8000-000000000000" } });
+  assert.match(JSON.stringify(status), /no mod update to roll back/);
 });
 
 test("a boot that logs Done and then crashes counts as a crash", async () => {

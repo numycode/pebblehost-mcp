@@ -6,22 +6,26 @@
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { compareModVersions, isMajorChange, isSemver, readMod, resolveMods, type Builtins, type FabricMod } from "./fabric.js";
-import { MOD_ARCHIVE_DIR, redactSecrets } from "./guard.js";
+import { isProtectedPath, isSecretPath, MOD_ARCHIVE_DIR, redactSecrets } from "./guard.js";
 import { cleanConsoleLine, entryKind, type FileAttributes, type PebbleHostClient } from "./pebblehost.js";
 import { fetchAllowed, MAX_JAR_BYTES, onlinePlayers, SOURCE_HOSTS, type Fetch } from "./plugin-updater.js";
 
 /** Builds younger than this get a warning. */
 const NEW_BUILD_HOURS = 72;
 const LOG = "logs/latest.log";
+const JOURNAL = "journal.json";
+const SPARE_JOURNAL = "spare-journal.json";
 /** Mods that keep data in the world folder: mod id -> file name. */
 const DATA_FILES: Record<string, string> = { exchangelife: "exchangelife.json" };
 const MAX_CONFIG_FILES = 200;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const MAX_CANDIDATES_TRIED = 5;
 const DONE = /Done \([\d.,]+s\)!/;
-const CRASH = /Incompatible mods? found|Some of your mods are incompatible|Failed to start the minecraft server|Minecraft Crash Report|Encountered an unexpected exception/;
+// Only error-level lines and the raw lines after them: chat is INFO, and its lines start with a log prefix.
+const CRASH = /^\[[^\]]*\] \[[^\]]*\/(?:ERROR|FATAL)\](?: \([^)]*\))?:? (?:Incompatible mods? found|Some of your mods are incompatible|Failed to start the minecraft server|Encountered an unexpected exception)|^(?:---- Minecraft Crash Report|(?:\S+: )?Some of your mods are incompatible)/;
 const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/;
 
+const controlsRanks = (configName: string) => isProtectedPath(`config/${configName}`);
 const digest = (type: string, bytes: Uint8Array) => createHash(type).update(bytes).digest("hex");
 
 interface Build {
@@ -54,6 +58,8 @@ export interface Change {
   build: Build;
   major: boolean;
   github: boolean;
+  /** The page it comes from, shown before approval and part of the plan. */
+  source: string;
   /** Names a config file of this mod may start with. */
   configNames: string[];
 }
@@ -65,6 +71,8 @@ export interface Journal {
   /** Paths copied to <stamp>/before/ while the server was stopped. */
   saved: string[];
   dataFiles: string[];
+  /** Rank and secret config paths, which no tool copies or restores. */
+  notSaved?: string[];
   /** Set by the first full rollback; configs may be edited after it, so they are never restored twice. */
   configsRestored?: boolean;
   message?: string;
@@ -280,7 +288,7 @@ export class ModUpdater {
           else {
             const slug = source.type === "modrinth" ? source.slug : source.repo.split("/")[1];
             const change = { id: old.id, oldFile: jar.file, newFile: build.file, oldVersion: old.version, newVersion: mod.version, bytes, mod, build };
-            return { change: { ...change, major: isMajorChange(old.version, mod.version), github: source.type === "github", configNames: [old.id, slug] }, skipped };
+            return { change: { ...change, major: isMajorChange(old.version, mod.version), github: source.type === "github", source: source.type === "github" ? `https://github.com/${source.repo}` : `https://modrinth.com/mod/${source.slug} (project ${source.projectId})`, configNames: [old.id, slug] }, skipped };
           }
         }
       } catch (err) {
@@ -319,6 +327,7 @@ export class ModUpdater {
     const warnings = [
       ...(c.major ? ["MAJOR VERSION UPDATE"] : []),
       ...(c.build.channel !== "release" ? [`${c.build.channel} pre-release`] : []),
+      ...(c.configNames.some(controlsRanks) ? ["its config folder controls ranks, so it is neither saved nor rolled back"] : []),
       ...(!(hours >= NEW_BUILD_HOURS) ? [`very new: published ${hours} hours ago`] : []),
     ];
     return {
@@ -327,6 +336,7 @@ export class ModUpdater {
       to: c.newVersion,
       remove: `mods/${c.oldFile}`,
       add: `mods/${c.newFile}`,
+      source: c.source,
       channel: c.build.channel,
       published: c.build.published,
       age_hours: hours,
@@ -369,9 +379,9 @@ export class ModUpdater {
       // Swap and rollback tell old from new by name.
       if (changes.some((d) => d !== c && d.oldFile.toLowerCase() === c.newFile.toLowerCase())) problems.push(`mods/${c.newFile} is another updated mod's old file name`);
     }
-    const lines = [...jars.map((j) => `${j.file}:${j.sha512}`), ...changes.map((c) => `${c.oldFile}>${c.newFile}:${c.build.hash.value}`)];
+    const lines = [...jars.map((j) => `${j.file}:${j.sha512}`), ...changes.map((c) => `${c.oldFile}>${c.newFile}:${c.build.hash.value}:${c.source}`)];
     const id = digest("sha256", Buffer.from(lines.join("\n"))).slice(0, 16);
-    return { id, problems, existing: [...after.errors, ...after.conflicts].filter((x) => !problems.includes(x)), backup: changes.some((c) => c.major || c.github || Object.hasOwn(DATA_FILES, c.id)) };
+    return { id, problems, existing: [...after.errors, ...after.conflicts].filter((x) => !problems.includes(x)), backup: changes.some((c) => c.major || c.github || c.configNames.some(controlsRanks) || Object.hasOwn(DATA_FILES, c.id)) };
   }
 
   // Applying
@@ -462,14 +472,35 @@ export class ModUpdater {
     if (digest("sha256", back) !== digest("sha256", bytes)) throw new Error(`${path}, downloaded again, did not match what was uploaded.`);
   }
 
+  /**
+   * Writes the journal twice, checking each copy, the spare one first: whenever a write is cut short,
+   * the other file is whole.
+   */
   private async writeJournal(server: string, journal: Journal): Promise<void> {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await this.client.modsWriteJournal(server, `${MOD_ARCHIVE_DIR}/${journal.stamp}/journal.json`, JSON.stringify(journal, null, 2));
-      } catch (err) {
-        if (attempt === 3) throw err;
-        await this.sleep();
+    const content = JSON.stringify(journal, null, 2);
+    for (const name of [SPARE_JOURNAL, JOURNAL]) {
+      const path = `${MOD_ARCHIVE_DIR}/${journal.stamp}/${name}`;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await this.client.modsWriteJournal(server, path, content);
+          if ((await this.client.modsReadText(server, path)) !== content) throw new Error(`${path} was not written completely.`);
+          break;
+        } catch (err) {
+          if (attempt === 3) throw err;
+          await this.sleep();
+        }
       }
+    }
+  }
+
+  private async readJournal(server: string, stamp: string): Promise<Journal> {
+    const read = async (name: string) => JSON.parse(await this.client.modsReadText(server, `${MOD_ARCHIVE_DIR}/${stamp}/${name}`)) as Journal;
+    try {
+      return await read(JOURNAL);
+    } catch (err) {
+      // Only a damaged journal: one that can't be reached now must not be replaced by an older state.
+      if (!(err instanceof SyntaxError)) throw err;
+      return read(SPARE_JOURNAL);
     }
   }
 
@@ -479,8 +510,8 @@ export class ModUpdater {
     if (!(await has("/", "old-jars")) || !(await has("old-jars", "mods"))) return undefined;
     const stamps = (await this.list(server, MOD_ARCHIVE_DIR)).map((a) => a.name).filter((n) => STAMP.test(n)).sort().reverse();
     for (const stamp of stamps) {
-      if (!(await has(`${MOD_ARCHIVE_DIR}/${stamp}`, "journal.json"))) continue;
-      const journal = JSON.parse(await this.client.modsReadText(server, `${MOD_ARCHIVE_DIR}/${stamp}/journal.json`)) as Journal;
+      if (!(await has(`${MOD_ARCHIVE_DIR}/${stamp}`, JOURNAL))) continue;
+      const journal = await this.readJournal(server, stamp);
       if (journal.status !== "staged" && journal.status !== "aborted") return journal;
     }
     return undefined;
@@ -499,11 +530,13 @@ export class ModUpdater {
   }
 
   /** The config/ files and folders that belong to the changed mods, and their world data files. */
-  private async filesToSave(server: string, changes: Change[]): Promise<{ saved: string[]; dataFiles: string[] }> {
+  private async filesToSave(server: string, changes: Change[]): Promise<{ saved: string[]; dataFiles: string[]; notSaved: string[] }> {
     const norm = (s: string) => s.toLowerCase().replaceAll("_", "-");
     const names = changes.flatMap((c) => c.configNames).map(norm);
     const saved: string[] = [];
+    const notSaved: string[] = [];
     const walk = async (path: string, entry: FileAttributes, depth: number): Promise<void> => {
+      if (isProtectedPath(path) || isSecretPath(path)) return void notSaved.push(path);
       const kind = entryKind(entry);
       if (kind === "file" && Number(entry.size) > MAX_CONFIG_BYTES) throw new Error(`Refused: ${path} is too large to save; update this mod by hand.`);
       if (kind === "file") saved.push(path);
@@ -531,7 +564,7 @@ export class ModUpdater {
       if (entryKind(entry) !== "file") throw new Error(`Refused: ${world}/${file} is not a confirmed regular file.`);
       dataFiles.push(`${world}/${file}`);
     }
-    return { saved, dataFiles };
+    return { saved, dataFiles, notSaved };
   }
 
   private async apply(server: string, env: Environment, jars: Installed[], changes: Change[], needsBackup: boolean) {
@@ -624,7 +657,7 @@ export class ModUpdater {
     if (!problem) {
       journal.status = "done";
       const unrecorded = await this.writeJournal(server, journal).then(() => "", (e: Error) => ` But recording that failed (${e.message}), so it still counts as unfinished: set "status" to "done" in ${dir}/journal.json in the panel. mod_rollback would undo this working update.`);
-      return { result: `Updated: the server is up and every updated mod shows its new version.${unrecorded}`, backup, saved_in: dir };
+      return { result: `Updated: the server is up and every updated mod shows its new version.${unrecorded}`, backup, saved_in: dir, ...(journal.notSaved?.length ? { not_saved: journal.notSaved } : {}) };
     }
     const joined = boot.lines.some((l) => / joined the game\s*$/.test(l));
     // Exchange-life's data is put back only when nobody can have played on the new version.
@@ -789,7 +822,7 @@ export class ModUpdater {
       delete journal.message;
       await this.writeJournal(server, journal);
       const data = restoreData || !journal.dataFiles.length ? "" : ` ${journal.dataFiles.join(", ")} was not restored.`;
-      return `Rolled back: the old jars load again${restored.length ? `; restored ${restored.join(", ")}` : ""}.${data}`;
+      return `Rolled back: the old jars load again${restored.length ? `; restored ${restored.join(", ")}` : ""}.${data}${journal.notSaved?.length ? ` Never saved, so still as the new version left it: ${journal.notSaved.join(", ")}.` : ""}`;
     } catch (err) {
       return fail((err as Error).message);
     }
