@@ -219,7 +219,7 @@ Only with `PEBBLEHOST_ENABLE_MOD_UPDATER=true`. It updates the jars in `mods/` o
 
 Nothing is deleted, and apart from `exchangelife.json` the world is never touched. If the MCP process or connection dies partway, the journal stays unfinished: further updates are refused until `mod_rollback`. An apply that takes more than 4 minutes carries on by itself; follow it with `mod_update_status`. No file tool can read or write `old-jars/mods/`.
 
-Limits: a config file named unlike its mod isn't saved; bundled mods are checked by their newest bundled version, so an unusual case shows up only in the boot check; clean `old-jars/mods/` up in the panel from time to time.
+Limits: a config file named unlike its mod isn't saved; client-only jars are left alone; bundled mods are checked less closely than Loader does, so an unusual case shows up only in the boot check; `set_power` and `kill_server` refuse while an update or rollback runs, but the panel itself can't be stopped from starting the server; clean `old-jars/mods/` up in the panel from time to time.
 
 ### Backups
 

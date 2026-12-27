@@ -10,9 +10,11 @@ const WAIT_MS = 4 * 60_000;
 // One per client: the HTTP transport builds a new MCP server for every request.
 const updaters = new WeakMap<PebbleHostClient, ModUpdater>();
 
-async function finishOrReport(updater: ModUpdater, what: string, work: () => Promise<unknown>) {
-  if (updater.run?.running) throw new Error(`${updater.run.what} is still running; call mod_update_status.`);
-  const run: NonNullable<ModUpdater["run"]> = (updater.run = { what, running: true });
+async function finishOrReport(updater: ModUpdater, server: string, what: string, work: () => Promise<unknown>) {
+  const busy = updater.runs.get(server);
+  if (busy?.running) throw new Error(`${busy.what} is still running; call mod_update_status.`);
+  const run: NonNullable<typeof busy> = { what, running: true };
+  updater.runs.set(server, run);
   const done = work()
     .then((result) => (run.result = result))
     .catch((err: Error) => {
@@ -59,7 +61,7 @@ export function registerModUpdaterTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, plan: id }) => {
       const s = client.resolveServer(arg);
-      return finishOrReport(u, "mod_update_all", () => u.update(s, undefined, id));
+      return finishOrReport(u, s, "mod_update_all", () => u.update(s, undefined, id));
     },
   );
 
@@ -73,7 +75,7 @@ export function registerModUpdaterTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, mods, plan: id }) => {
       const s = client.resolveServer(arg);
-      return finishOrReport(u, "mod_update", () => u.update(s, [...new Set(mods)], id));
+      return finishOrReport(u, s, "mod_update", () => u.update(s, [...new Set(mods)], id));
     },
   );
 
@@ -87,7 +89,7 @@ export function registerModUpdaterTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, restore_exchangelife_data: data }) => {
       const s = client.resolveServer(arg);
-      return finishOrReport(u, "mod_rollback", () => u.rollback(s, data));
+      return finishOrReport(u, s, "mod_rollback", () => u.rollback(s, data));
     },
   );
 
@@ -99,6 +101,9 @@ export function registerModUpdaterTools({ server, client }: ToolContext) {
       inputSchema: { server: serverArg },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ server: arg }) => text({ this_process: u.run ?? null, ...(await u.lastUpdate(client.resolveServer(arg))) }),
+    async ({ server: arg }) => {
+      const s = client.resolveServer(arg);
+      return text({ this_process: u.runs.get(s) ?? null, ...(await u.lastUpdate(s)) });
+    },
   );
 }

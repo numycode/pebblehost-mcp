@@ -82,6 +82,7 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
     async ({ server: arg, action }) => {
       const id = client.resolveServer(arg);
+      client.checkPowerFree(id);
       await client.setPower(id, action);
       return text(`Sent "${action}" to server ${id}.`);
     },
@@ -98,6 +99,7 @@ export function registerServerTools({ server, client }: ToolContext) {
     },
     async ({ server: arg }) => {
       const id = client.resolveServer(arg);
+      client.checkPowerFree(id);
       await client.setPower(id, "kill");
       return text(`Sent "kill" to server ${id}.`);
     },

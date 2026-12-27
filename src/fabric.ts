@@ -181,5 +181,14 @@ export function resolveMods(roots: FabricMod[], builtins: Builtins): Resolution 
       }
     }
   }
+  // Loader loads one copy per id, so one bundled version has to suit every mod at once.
+  for (const [id, copies] of found) {
+    if (rootIds.has(id) || builtins.has(id)) continue;
+    const suits = (version: string) =>
+      [...active, ...best].every((m) => (!m.depends[id] || anyMatches(version, m.depends[id])) && !(m.breaks[id] && anyMatches(version, m.breaks[id])));
+    if (!copies.some((c) => suits(c.version)) && !errors.some((e) => e.includes(` ${id} `))) {
+      errors.push(`no single bundled copy of ${id} (${copies.map((c) => c.version).join(", ")}) suits every mod`);
+    }
+  }
   return { errors, conflicts };
 }

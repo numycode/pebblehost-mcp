@@ -42,11 +42,12 @@ let players = 0;
 let backupSucceeds = true;
 let renames = 0;
 /** What the next starts do; "ok" once the list is used up. */
-let boots: Array<"ok" | "crash" | "hang" | "lose-mod"> = [];
+let boots: Array<"ok" | "crash" | "hang" | "lose-mod" | "done-crash"> = [];
 /** Return true to make a rename request fail after moving only its first file. */
 let breakRename: ((n: number) => boolean) | undefined;
 /** How many of the next panel calls answer 429. */
 let limited = 0;
+let retryAfter = "0";
 let onStop: (() => void) | undefined;
 let panelUrl = "";
 
@@ -64,7 +65,8 @@ function start() {
   if (boot === "lose-mod") mods.pop();
   const lines = [`[12:00:00] [main/INFO]: Loading Minecraft ${MC} with Fabric Loader 0.20.1`];
   lines.push(`[12:00:00] [main/INFO]: Loading ${mods.length + 2} mods:`, "\t- java 25", `\t- minecraft ${MC}`, ...mods.map((m) => `\t- ${m.id} ${m.version}`));
-  if (boot === "ok" || boot === "lose-mod") lines.push('[12:00:09] [Server thread/INFO]: Done (9.1s)! For help, type "help"');
+  if (boot === "ok" || boot === "lose-mod" || boot === "done-crash") lines.push('[12:00:09] [Server thread/INFO]: Done (9.1s)! For help, type "help"');
+  if (boot === "done-crash") lines.push("[12:00:10] [Server thread/ERROR]: Encountered an unexpected exception");
   if (boot === "crash") lines.push("[12:00:01] [main/ERROR]: Incompatible mods found!");
   power = boot === "crash" ? "offline" : boot === "hang" ? "starting" : "running";
   put("logs/latest.log", `${lines.join("\n")}\n${boot}-${powers.length}\n`);
@@ -95,7 +97,7 @@ const http = createServer(async (req, res) => {
   if (url.pathname === "/api/client/servers/5f1680e2/resources") return json(200, { attributes: { state: power, resources: {} } });
   if (limited > 0) {
     limited--;
-    res.writeHead(429, { "Retry-After": "0" });
+    res.writeHead(429, { "Retry-After": retryAfter });
     return res.end();
   }
   const rest = url.pathname.replace("/api/client/servers/5f1680e2/", "");
@@ -238,6 +240,8 @@ beforeEach(() => {
   players = 0;
   backupSucceeds = true;
   renames = 0;
+  limited = 0;
+  retryAfter = "0";
   boots = [];
   breakRename = undefined;
   onStop = () => put("world/exchangelife.json", "lives saved at stop");
@@ -453,6 +457,63 @@ test("a rate-limited panel call is sent again", async () => {
   assert.ok((await client.listFiles("5f1680e2", "mods")).length);
 });
 
+test("a rate limit given as a date is waited out, and console commands are never resent", async () => {
+  limited = 1;
+  retryAfter = new Date(Date.now() - 1000).toUTCString();
+  assert.ok((await client.listFiles("5f1680e2", "mods")).length);
+  limited = 1;
+  await assert.rejects(client.sendCommand("5f1680e2", "list"), /429/);
+});
+
+test("one bundled copy has to suit every mod", () => {
+  const host = (id: string, v: string) => readMod(jar(id, "1", {}, { "META-INF/jars/lib.jar": jar("lib", v) }));
+  const needs = (id: string, range: string) => readMod(jar(id, "1", { depends: { lib: range } }));
+  const two = [host("h1", "1.0"), host("h2", "2.0")];
+  assert.match(resolveMods([...two, needs("aa", "<2"), needs("bb", ">=2")], new Map()).errors.join(), /no single bundled copy of lib/);
+  assert.deepEqual(resolveMods([...two, needs("aa", "<2")], new Map()).errors, []);
+});
+
+test("client-only mods are left alone", async () => {
+  put("mods/fabric-api-0.1.0.jar", jar("fabric-api", "0.1.0", { environment: "client" }));
+  const report = (await updater().check("5f1680e2")) as Record<string, any>;
+  assert.ok(!report.updates.some((u: any) => u.mod === "fabric-api"));
+  assert.match(report.skipped_jars.join("\n"), /client-only/);
+});
+
+test("a jar replaced while the server stops is not swapped out", async () => {
+  const other = jar("fabric-api", "0.1.5");
+  onStop = () => put("mods/fabric-api-0.1.0.jar", other);
+  await assert.rejects(apply(), /fabric-api-0\.1\.0\.jar changed during the update/);
+  assert.deepEqual([modsNow(), files.get("mods/fabric-api-0.1.0.jar")], [OLD_MODS, other]);
+});
+
+test("the plan covers the installed jars", async () => {
+  const u = updater();
+  const first = (await u.update("5f1680e2")) as { plan: string };
+  put("mods/quiet-air.jar", jar("quiet-air", "0.9.0"));
+  assert.notEqual(((await u.update("5f1680e2")) as { plan: string }).plan, first.plan);
+});
+
+test("power is held while an update runs", async () => {
+  onStop = () => assert.throws(() => client.checkPowerFree("5f1680e2"), /update or rollback is running/);
+  await apply();
+  client.checkPowerFree("5f1680e2");
+});
+
+test("a boot that logs Done and then crashes counts as a crash", async () => {
+  boots = ["done-crash"];
+  assert.match((await apply()).result, /crashed while starting/);
+});
+
+test("rollback recreates a config folder the new version removed", async () => {
+  put("config/exchangelife/shop.json", "kept");
+  await apply();
+  files.delete("config/exchangelife/shop.json");
+  dirs.delete("config/exchangelife");
+  assert.match(((await updater().rollback("5f1680e2", false)) as { result: string }).result, /^Rolled back/);
+  assert.equal(read("config/exchangelife/shop.json"), "kept");
+});
+
 // Guards and registration
 
 test("general file tools still refuse mod jars and can't touch the updater's archive", async () => {
@@ -461,6 +522,8 @@ test("general file tools still refuse mod jars and can't touch the updater's arc
   await assert.rejects(client.readFile("5f1680e2", `${DIR}/before/config/x.json`), /Refused/);
   await assert.rejects(client.writeFile("5f1680e2", `${DIR}/journal.json`, "{}"), /Refused/);
   await assert.rejects(client.modsMove("5f1680e2", [{ from: "mods/a.jar", to: "plugins/a.jar" }]), /Refused/);
+  await assert.rejects(client.compressFiles("5f1680e2", ["old-jars"]), /config copies/);
+  await assert.rejects(client.compressFiles("5f1680e2", ["old-jars/mods/"]), /Refused/);
   await assert.rejects(client.modsUpload("5f1680e2", "mods/a.jar", new Uint8Array(1)), /can't write/);
   await assert.rejects(client.modsDownload("5f1680e2", "ops.json", 10), /can't read/);
 });

@@ -276,6 +276,23 @@ export class PebbleHostClient {
   }
 
   /** Runs fn when no other plugin_update on this server is running; the lock is released however fn ends. */
+  private readonly heldPower = new Set<string>();
+
+  /** While a mod update or rollback runs, the power tools refuse: a start mid-swap would load half a set. */
+  async holdingPower<T>(server: string, fn: () => Promise<T>): Promise<T> {
+    const key = server.toLowerCase().slice(0, 8);
+    this.heldPower.add(key);
+    try {
+      return await fn();
+    } finally {
+      this.heldPower.delete(key);
+    }
+  }
+
+  checkPowerFree(server: string): void {
+    if (this.heldPower.has(server.toLowerCase().slice(0, 8))) throw new Error("Refused: a mod update or rollback is running; call mod_update_status.");
+  }
+
   async withPluginLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
     return runQueued(this.pluginQueues, server.toLowerCase().slice(0, 8), fn);
   }
@@ -400,10 +417,11 @@ export class PebbleHostClient {
     await this.writeText(server, safePath(path), content);
   }
 
-  /** Creates one folder in old-jars/, old-jars/mods/, or config/. */
+  /** Creates old-jars/, old-jars/mods/, or a folder below old-jars/mods/ or config/. */
   async modsCreateFolder(server: string, path: string): Promise<void> {
     const { dir, name } = splitPath(path);
-    if (path !== "old-jars" && path !== MOD_ARCHIVE_DIR && !path.startsWith(`${MOD_ARCHIVE_DIR}/`)) throw new Error(`Refused: the mod updater can't create ${path}.`);
+    safePath(path);
+    if (path !== "old-jars" && path !== MOD_ARCHIVE_DIR && !path.startsWith(`${MOD_ARCHIVE_DIR}/`) && path !== "config" && !path.startsWith("config/")) throw new Error(`Refused: the mod updater can't create ${path}.`);
     await this.request("POST", this.filesPath(server, "create-folder"), { root: `/${dir}`, name });
   }
 
@@ -477,9 +495,13 @@ export class PebbleHostClient {
     });
     let res = await request();
     // Rate limited means not done, so it is safe to send again; the mod updater makes many calls in a row.
-    for (let retry = 0; res.status === 429 && retry < 3; retry++) {
+    // A console command is not resent: its caller may have given up and sent the next one.
+    for (let retry = 0; res.status === 429 && retry < 3 && !path.endsWith("/command"); retry++) {
       await res.body?.cancel();
-      await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get("retry-after") ?? 5), 60) * 1000));
+      // Seconds or an HTTP date.
+      const after = res.headers.get("retry-after") ?? "5";
+      const seconds = Number.isNaN(Number(after)) ? (Date.parse(after) - Date.now()) / 1000 : Number(after);
+      await new Promise((r) => setTimeout(r, (Number.isNaN(seconds) ? 5 : Math.max(0, Math.min(seconds, 60))) * 1000));
       res = await request();
     }
     const text = await res.text();
@@ -719,6 +741,9 @@ export class PebbleHostClient {
     }
     const [root] = parents;
     paths.forEach(checkSecretPath);
+    // Folders that contain the updaters' copies: zipping them would expose saved configs.
+    const holder = paths.find((p) => ["old-jars", MOD_ARCHIVE_DIR].includes(Object.values(splitPath(p)).filter(Boolean).join("/").toLowerCase()));
+    if (holder) throw new Error(`Refused: ${holder} holds the mod updater's config copies, which may hold secrets.`);
     if (!this.allowsJarsAndArchives) {
       throw new Error("compress_files is off: it creates archives. Set PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true to allow it.");
     }
