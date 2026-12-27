@@ -495,14 +495,103 @@ test("the plan covers the installed jars", async () => {
 });
 
 test("power is held while an update runs", async () => {
-  onStop = () => assert.throws(() => client.checkPowerFree("5f1680e2"), /update or rollback is running/);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(client).connect(b);
+  const mcp = new Client({ name: "t", version: "0" });
+  await mcp.connect(a);
+  backups.push({ uuid: "old", completed_at: "2026-12-26T12:00:00Z", is_successful: true });
+  const calls = [["set_power", { action: "start" }], ["kill_server", {}], ["restore_backup", { backup: "old" }]] as const;
+  let refused: Promise<unknown[]> | undefined;
+  onStop = () => (refused = Promise.all(calls.map(([name, args]) => mcp.callTool({ name, arguments: args }))));
   await apply();
+  const results = await refused!;
+  assert.equal(results.length, 3);
+  for (const r of results) assert.match(JSON.stringify(r), /update or rollback is running/);
+  assert.deepEqual(powers, ["stop", "start"]);
   client.checkPowerFree("5f1680e2");
 });
 
 test("a boot that logs Done and then crashes counts as a crash", async () => {
   boots = ["done-crash"];
   assert.match((await apply()).result, /crashed while starting/);
+});
+
+test("a crashed server that can't answer is still rolled back", async () => {
+  boots = ["done-crash"];
+  const answer = client.runConsoleCommand;
+  client.runConsoleCommand = async (...args) => (powers.at(-1) === "start" ? { lines: [], source: "none" } : answer(...args));
+  assert.match((await apply()).rollback, /^Rolled back/);
+  assert.deepEqual(modsNow(), OLD_MODS);
+});
+
+test("lives are back even when the rollback then fails, and a retry finishes it", async () => {
+  boots = ["crash"];
+  const power = client.setPower.bind(client);
+  client.setPower = async (server, signal) => {
+    await power(server, signal);
+    if (signal !== "start" || powers.filter((p) => p === "start").length > 1) return;
+    put("world/exchangelife.json", "broken by the new version");
+    breakRename = () => !(breakRename = undefined);
+  };
+  assert.match((await apply()).rollback, /ROLLBACK FAILED/);
+  assert.equal(read("world/exchangelife.json"), "lives saved at stop");
+  onStop = undefined;
+  assert.match(((await updater().rollback("5f1680e2", false)) as { result: string }).result, /^Rolled back/);
+  assert.deepEqual(modsNow(), OLD_MODS);
+});
+
+test("a stop that takes too long is never reported as started again", async () => {
+  client.setPower = async (_, signal) => void (signal === "stop" && (power = "stopping"));
+  await assert.rejects(apply(), /did not stop in time.*NOT UP \(state: stopping\)/);
+  assert.deepEqual(modsNow(), OLD_MODS);
+});
+
+test("a journal write is retried, and a lasting failure doesn't hide that the update worked", async () => {
+  const write = client.modsWriteJournal.bind(client);
+  let failures = 2;
+  client.modsWriteJournal = async (s, p, c) => {
+    if (c.includes('"done"') && failures-- > 0) throw new Error("HTTP 502");
+    return write(s, p, c);
+  };
+  assert.match((await apply()).result, /new version\.$/);
+  assert.equal(journal().status, "done");
+});
+
+test("a lasting journal failure still says that the update worked", async () => {
+  const write = client.modsWriteJournal.bind(client);
+  client.modsWriteJournal = async (s, p, c) => {
+    if (c.includes('"done"')) throw new Error("HTTP 502");
+    return write(s, p, c);
+  };
+  assert.match((await apply()).result, /^Updated.*recording that failed \(HTTP 502\)/);
+});
+
+test("too many config files refuse the update before the server stops", async () => {
+  for (let i = 0; i < 201; i++) put(`config/exchangelife/${i}.json`, "x");
+  await assert.rejects(apply(), /more than 200 config files/);
+  assert.deepEqual(powers, []);
+});
+
+test("saving many config files doesn't list their folders again each time", async () => {
+  for (let i = 0; i < 50; i++) put(`config/exchangelife/${i}.json`, "x");
+  let lists = 0;
+  const list = client.updaterList.bind(client);
+  client.updaterList = async (...args) => (lists++, list(...args));
+  await apply();
+  assert.ok(lists < 100, `${lists} listings`);
+});
+
+test("chat can't fake the server's version", async () => {
+  put("logs/2026-12-27-1.log.gz", gzipSync(files.get("logs/latest.log")!));
+  put("logs/latest.log", "[00:00:01] [Server thread/INFO]: <p> Loading Minecraft 1.20 with Fabric Loader 0.1\n");
+  assert.equal(((await updater().check("5f1680e2")) as Record<string, any>).minecraft_version, MC);
+});
+
+test("a rate limit longer than a minute is reported at once", async () => {
+  limited = 1;
+  retryAfter = "600";
+  await assert.rejects(client.createBackup("5f1680e2"), /429/);
+  assert.equal(limited, 0);
 });
 
 test("rollback recreates a config folder the new version removed", async () => {
@@ -522,7 +611,8 @@ test("general file tools still refuse mod jars and can't touch the updater's arc
   await assert.rejects(client.readFile("5f1680e2", `${DIR}/before/config/x.json`), /Refused/);
   await assert.rejects(client.writeFile("5f1680e2", `${DIR}/journal.json`, "{}"), /Refused/);
   await assert.rejects(client.modsMove("5f1680e2", [{ from: "mods/a.jar", to: "plugins/a.jar" }]), /Refused/);
-  await assert.rejects(client.compressFiles("5f1680e2", ["old-jars"]), /config copies/);
+  const archives = new PebbleHostClient(loadConfig({ ...env(), PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES: "true" }));
+  for (const path of ["old-jars", "./old-jars", "OLD-JARS/", "old-jars/mods", ".", "/"]) await assert.rejects(archives.compressFiles("5f1680e2", [path]), /Refused/, path);
   await assert.rejects(client.compressFiles("5f1680e2", ["old-jars/mods/"]), /Refused/);
   await assert.rejects(client.modsUpload("5f1680e2", "mods/a.jar", new Uint8Array(1)), /can't write/);
   await assert.rejects(client.modsDownload("5f1680e2", "ops.json", 10), /can't read/);

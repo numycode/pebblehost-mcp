@@ -88,12 +88,12 @@ export interface ModUpdaterOptions {
   consoleWaitMs?: number;
 }
 
-/** Versions from the current boot's Fabric Loader lines in logs/latest.log. */
+/** Versions from the current boot's Fabric Loader lines in logs/latest.log. Only the main thread's lines count: chat is on the server thread. */
 export function readFabricLog(log: string): { minecraft?: string; loader?: string; mods: Map<string, string> } {
   const lines = log.split("\n").map(cleanConsoleLine);
-  const start = lines.map((l) => /Loading Minecraft (\S+) with Fabric Loader (\S+)\s*$/.exec(l)).find(Boolean);
+  const start = lines.map((l) => /^\[[^\]]*\] \[main\/[^\]]*\].*Loading Minecraft (\S+) with Fabric Loader (\S+)\s*$/.exec(l)).find(Boolean);
   const mods = new Map<string, string>();
-  const at = lines.findIndex((l) => /Loading \d+ mods?:\s*$/.test(l));
+  const at = lines.findIndex((l) => /^\[[^\]]*\] \[main\/[^\]]*\].*Loading \d+ mods?:\s*$/.test(l));
   for (let i = at + 1; at >= 0 && i < lines.length; i++) {
     const m = /^\s+(?:\|\s+)*(?:-|\|--|\\--) ([a-z][a-z0-9_-]+) (\S+)\s*$/.exec(lines[i]);
     if (!m) break;
@@ -411,8 +411,9 @@ export class ModUpdater {
     await new Promise((r) => setTimeout(r, this.pollMs));
   }
 
-  private async waitOffline(server: string): Promise<boolean> {
-    const deadline = Date.now() + (this.options.stopTimeoutMs ?? 3 * 60_000);
+  /** By default longer than the 10 minutes after which Pterodactyl's Wings ends a slow stop itself. */
+  private async waitOffline(server: string, ms = 11 * 60_000): Promise<boolean> {
+    const deadline = Date.now() + (this.options.stopTimeoutMs ?? ms);
     do {
       if ((await this.state(server).catch(() => undefined)) === "offline") return true;
       await this.sleep();
@@ -437,7 +438,11 @@ export class ModUpdater {
     throw new Error("Refused: the backup did not finish in time, so nothing was changed.");
   }
 
+  /** Folders ensureFolder has seen in this apply or rollback, so many files don't mean many listings. */
+  private readonly folders = new Set<string>();
+
   private async ensureFolder(server: string, path: string): Promise<void> {
+    if (this.folders.has(`${server}:${path}`)) return;
     let parent = "";
     for (const name of path.split("/")) {
       const current = parent ? `${parent}/${name}` : name;
@@ -446,6 +451,7 @@ export class ModUpdater {
       else if (entryKind(entry) !== "directory") throw new Error(`Refused: ${current} is not a confirmed regular folder.`);
       parent = current;
     }
+    this.folders.add(`${server}:${path}`);
   }
 
   /** Uploads a copy into old-jars/mods/ and reads it back. */
@@ -457,7 +463,14 @@ export class ModUpdater {
   }
 
   private async writeJournal(server: string, journal: Journal): Promise<void> {
-    await this.client.modsWriteJournal(server, `${MOD_ARCHIVE_DIR}/${journal.stamp}/journal.json`, JSON.stringify(journal, null, 2));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.client.modsWriteJournal(server, `${MOD_ARCHIVE_DIR}/${journal.stamp}/journal.json`, JSON.stringify(journal, null, 2));
+      } catch (err) {
+        if (attempt === 3) throw err;
+        await this.sleep();
+      }
+    }
   }
 
   /** The newest journal that got as far as touching mods/. */
@@ -492,6 +505,7 @@ export class ModUpdater {
     const saved: string[] = [];
     const walk = async (path: string, entry: FileAttributes, depth: number): Promise<void> => {
       const kind = entryKind(entry);
+      if (kind === "file" && Number(entry.size) > MAX_CONFIG_BYTES) throw new Error(`Refused: ${path} is too large to save; update this mod by hand.`);
       if (kind === "file") saved.push(path);
       else if (kind === "directory" && depth < 6) {
         for (const child of await this.list(server, path)) await walk(`${path}/${child.name}`, child, depth + 1);
@@ -521,6 +535,7 @@ export class ModUpdater {
   }
 
   private async apply(server: string, env: Environment, jars: Installed[], changes: Change[], needsBackup: boolean) {
+    this.folders.clear();
     const earlier = await this.journal(server);
     if (this.unfinished(earlier)) throw new Error(`Refused: the update ${earlier!.stamp} did not finish. Call mod_rollback first.`);
     const gate = async () => {
@@ -548,14 +563,23 @@ export class ModUpdater {
     await this.ensureFolder(server, `${dir}/old`);
     await this.ensureFolder(server, `${dir}/failed`);
     await this.writeJournal(server, journal);
+    // Files that can't be saved must refuse the update here, not after stopping the server.
+    await this.filesToSave(server, changes);
     await gate();
 
     const abort = async (why: string): Promise<never> => {
       journal.status = "aborted";
       journal.message = why;
       await this.writeJournal(server, journal).catch(() => {});
-      const started = await this.client.setPower(server, "start").then(() => "The server was started again.", (e: Error) => `STARTING THE SERVER FAILED (${e.message}).`);
-      throw new Error(`Refused: ${why} mods/ was not changed. ${started}`);
+      await this.client.setPower(server, "start").catch(() => {});
+      // An accepted request is no start: the daemon ignores it while a stop is still going.
+      let state: string | undefined;
+      for (let i = 0; i < 10 && state !== "starting" && state !== "running"; i++) {
+        await this.sleep();
+        state = await this.state(server).catch(() => undefined);
+      }
+      const up = state === "starting" || state === "running";
+      throw new Error(`Refused: ${why} mods/ was not changed. ${up ? "The server was started again." : `THE SERVER IS NOT UP (state: ${state ?? "unknown"}): start it once it is offline.`}`);
     };
     journal.status = "applying";
     await this.writeJournal(server, journal);
@@ -599,12 +623,12 @@ export class ModUpdater {
     const problem = boot.problem ?? this.missing(boot.lines, roots, expected);
     if (!problem) {
       journal.status = "done";
-      await this.writeJournal(server, journal);
-      return { result: "Updated: the server is up and every updated mod shows its new version.", backup, saved_in: dir };
+      const unrecorded = await this.writeJournal(server, journal).then(() => "", (e: Error) => ` But recording that failed (${e.message}), so it still counts as unfinished: set "status" to "done" in ${dir}/journal.json in the panel. mod_rollback would undo this working update.`);
+      return { result: `Updated: the server is up and every updated mod shows its new version.${unrecorded}`, backup, saved_in: dir };
     }
     const joined = boot.lines.some((l) => / joined the game\s*$/.test(l));
     // Exchange-life's data is put back only when nobody can have played on the new version.
-    const rollback = await this.revert(server, journal, !joined);
+    const rollback = await this.revert(server, journal, !joined, boot.crashed);
     return {
       result: `The update failed: ${problem}`,
       log: boot.lines.filter((l) => CRASH.test(l) || /\/(ERROR|FATAL)\]|^\s+- /.test(l)).slice(0, 30).map(redactSecrets),
@@ -635,15 +659,15 @@ export class ModUpdater {
   }
 
   /** Starts the server and watches the new boot's log until it is up, crashes, or takes too long. */
-  private async boot(server: string): Promise<{ lines: string[]; booted: boolean; problem?: string }> {
+  private async boot(server: string): Promise<{ lines: string[]; crashed?: boolean; problem?: string }> {
     let lines: string[] = [];
     // Without the log from before the start, the last boot could be taken for this one.
     const baseline = await this.client.modsReadText(server, LOG).catch(() => undefined);
-    if (baseline === undefined) return { lines, booted: false, problem: `${LOG} could not be read, so the start could not be watched.` };
+    if (baseline === undefined) return { lines, problem: `${LOG} could not be read, so the start could not be watched.` };
     try {
       await this.client.setPower(server, "start");
     } catch (err) {
-      return { lines, booted: false, problem: `the start request failed (${(err as Error).message}).` };
+      return { lines, problem: `the start request failed (${(err as Error).message}).` };
     }
     const timeout = this.options.restartTimeoutMs ?? 5 * 60_000;
     const deadline = Date.now() + timeout;
@@ -655,15 +679,15 @@ export class ModUpdater {
       if (log !== undefined) {
         lines = (log.startsWith(baseline) ? log.slice(baseline.length) : log).split("\n").map(cleanConsoleLine);
       }
-      if (lines.some((l) => CRASH.test(l))) return { lines, booted: false, problem: "the server crashed while starting." };
-      if (lines.some((l) => DONE.test(l))) return { lines, booted: true };
+      if (lines.some((l) => CRASH.test(l))) return { lines, crashed: true, problem: "the server crashed while starting." };
+      if (lines.some((l) => DONE.test(l))) return { lines };
       const state = await this.state(server).catch(() => undefined);
       if (state === "starting" || state === "running") started = true;
       // A few polls in a row, so a slow start request isn't read as a crash.
       offline = state === "offline" ? offline + 1 : 0;
-      if (offline >= (started ? 2 : 10)) return { lines, booted: false, problem: "the server went offline while starting." };
+      if (offline >= (started ? 2 : 10)) return { lines, problem: "the server went offline while starting." };
     }
-    return { lines, booted: false, problem: `the server did not finish starting within ${Math.round(timeout / 1000)} seconds.` };
+    return { lines, problem: `the server did not finish starting within ${Math.round(timeout / 1000)} seconds.` };
   }
 
   // Rolling back
@@ -688,10 +712,14 @@ export class ModUpdater {
    * Stops the server, puts the old jars and configs back (and the data files when asked), starts it,
    * and checks the old versions load. Safe to run again after any interruption. Returns what happened.
    */
-  private async revert(server: string, journal: Journal, restoreData: boolean): Promise<string> {
+  private async revert(server: string, journal: Journal, restoreData: boolean, crashed = false): Promise<string> {
+    this.folders.clear();
+    const dataLeft = new Set(restoreData ? journal.dataFiles : []);
     const configs = journal.configsRestored ? [] : journal.saved;
     const dir = `${MOD_ARCHIVE_DIR}/${journal.stamp}`;
-    const fail = async (why: string) => {
+    const fail = async (reason: string) => {
+      // A retry doesn't restore data by itself: someone may have played since.
+      const why = dataLeft.size ? `${reason} ${[...dataLeft].join(", ")} was not put back; restore_exchangelife_data does that, undoing lives gained or lost since the update.` : reason;
       journal.status = "rollback_failed";
       journal.message = why;
       await this.writeJournal(server, journal).catch(() => {});
@@ -699,22 +727,45 @@ export class ModUpdater {
     };
     try {
       const was = await this.state(server);
-      // Players may have joined since the update: never stop them.
-      if (was === "running" && (await this.players(server)) !== 0) {
+      // Players may have joined since the update: never stop them. A crashed server can't answer, and has none.
+      if (was === "running" && !crashed && (await this.players(server)) !== 0) {
         return await fail("players are online, so the server was not restarted.");
       }
       journal.status = "rolling_back";
       await this.writeJournal(server, journal);
       if (was !== "offline") {
         await this.client.setPower(server, "stop");
-        if (!(await this.waitOffline(server))) {
-          // A hung start ignores stop. Nothing has been played on it, so killing loses nothing.
-          if (was !== "starting" || this.client.destructiveToolsDisabled) return await fail("the server did not stop.");
+        // A hung start ignores stop. Nothing has been played on it, so killing loses nothing.
+        const killable = was === "starting" && !this.client.destructiveToolsDisabled;
+        if (!(await this.waitOffline(server, killable ? 3 * 60_000 : undefined))) {
+          if (!killable) return await fail("the server did not stop.");
           await this.client.setPower(server, "kill");
           if (!(await this.waitOffline(server))) return await fail("the server did not stop, even when killed.");
         }
       }
 
+      // Data first: if a later step fails, the old mod still finds the lives it knew.
+      const restored: string[] = [];
+      for (const path of [...dataLeft, ...configs]) {
+        const want = await this.client.modsDownload(server, `${dir}/before/${path}`, MAX_CONFIG_BYTES);
+        const slash = path.lastIndexOf("/");
+        // The new version may have moved or removed its config folder.
+        if (path.startsWith("config/")) await this.ensureFolder(server, path.slice(0, slash));
+        if ((await this.list(server, path.slice(0, slash))).some((a) => a.name === path.slice(slash + 1))) {
+          const current = await this.client.modsDownload(server, path, MAX_CONFIG_BYTES);
+          if (digest("sha256", current) === digest("sha256", want)) {
+            dataLeft.delete(path);
+            continue;
+          }
+          // What is about to be replaced is kept too.
+          await this.store(server, `${dir}/after/${this.now()}/${path}`, current);
+        }
+        await this.client.modsUpload(server, path, want);
+        dataLeft.delete(path);
+        restored.push(path);
+      }
+
+      if ((await this.state(server)) !== "offline") return await fail("the server was started during the rollback.");
       const names = async (path: string) => new Set((await this.list(server, path)).map((a) => a.name));
       let mods = await names("mods");
       const old = await names(`${dir}/old`);
@@ -729,23 +780,6 @@ export class ModUpdater {
       mods = await names("mods");
       const wrong = journal.changes.filter((c) => !mods.has(c.oldFile) || (c.oldFile !== c.newFile && mods.has(c.newFile)));
       if (wrong.length) return await fail(`mods/ still doesn't hold the old jar alone for ${wrong.map((c) => c.id).join(", ")}; the server was left stopped.`);
-
-      if ((await this.state(server)) !== "offline") return await fail("the server was started during the rollback.");
-      const restored: string[] = [];
-      for (const path of [...configs, ...(restoreData ? journal.dataFiles : [])]) {
-        const want = await this.client.modsDownload(server, `${dir}/before/${path}`, MAX_CONFIG_BYTES);
-        const slash = path.lastIndexOf("/");
-        // The new version may have moved or removed its config folder.
-        if (path.startsWith("config/")) await this.ensureFolder(server, path.slice(0, slash));
-        if ((await this.list(server, path.slice(0, slash))).some((a) => a.name === path.slice(slash + 1))) {
-          const current = await this.client.modsDownload(server, path, MAX_CONFIG_BYTES);
-          if (digest("sha256", current) === digest("sha256", want)) continue;
-          // What is about to be replaced is kept too.
-          await this.store(server, `${dir}/after/${this.now()}/${path}`, current);
-        }
-        await this.client.modsUpload(server, path, want);
-        restored.push(path);
-      }
 
       const boot = await this.boot(server);
       const problem = boot.problem ?? this.missing(boot.lines, [], new Map(journal.changes.map((c) => [c.id, c.oldVersion])));

@@ -10,6 +10,8 @@ import {
   checkSecretPath,
   checkWritablePath,
   isCodeFolder,
+  isPluginArchivePath,
+  normalizedSegments,
   REDACTED,
   redactSecrets,
   restoreRedacted,
@@ -275,7 +277,6 @@ export class PebbleHostClient {
     return this.config.pluginMinAgeHours ?? DEFAULT_PLUGIN_MIN_AGE_HOURS;
   }
 
-  /** Runs fn when no other plugin_update on this server is running; the lock is released however fn ends. */
   private readonly heldPower = new Set<string>();
 
   /** While a mod update or rollback runs, the power tools refuse: a start mid-swap would load half a set. */
@@ -293,6 +294,7 @@ export class PebbleHostClient {
     if (this.heldPower.has(server.toLowerCase().slice(0, 8))) throw new Error("Refused: a mod update or rollback is running; call mod_update_status.");
   }
 
+  /** Runs fn when no other plugin or mod update on this server is running; the lock is released however fn ends. */
   async withPluginLock<T>(server: string, fn: () => Promise<T>): Promise<T> {
     return runQueued(this.pluginQueues, server.toLowerCase().slice(0, 8), fn);
   }
@@ -497,11 +499,13 @@ export class PebbleHostClient {
     // Rate limited means not done, so it is safe to send again; the mod updater makes many calls in a row.
     // A console command is not resent: its caller may have given up and sent the next one.
     for (let retry = 0; res.status === 429 && retry < 3 && !path.endsWith("/command"); retry++) {
-      await res.body?.cancel();
       // Seconds or an HTTP date.
       const after = res.headers.get("retry-after") ?? "5";
       const seconds = Number.isNaN(Number(after)) ? (Date.parse(after) - Date.now()) / 1000 : Number(after);
-      await new Promise((r) => setTimeout(r, (Number.isNaN(seconds) ? 5 : Math.max(0, Math.min(seconds, 60))) * 1000));
+      // Such as the panel's limit on backups: report it instead of hanging.
+      if (seconds > 60) break;
+      await res.body?.cancel();
+      await new Promise((r) => setTimeout(r, (Number.isNaN(seconds) ? 5 : Math.max(0, seconds)) * 1000));
       res = await request();
     }
     const text = await res.text();
@@ -742,7 +746,7 @@ export class PebbleHostClient {
     const [root] = parents;
     paths.forEach(checkSecretPath);
     // Folders that contain the updaters' copies: zipping them would expose saved configs.
-    const holder = paths.find((p) => ["old-jars", MOD_ARCHIVE_DIR].includes(Object.values(splitPath(p)).filter(Boolean).join("/").toLowerCase()));
+    const holder = paths.find((p) => isPluginArchivePath(p) || !normalizedSegments(p).length);
     if (holder) throw new Error(`Refused: ${holder} holds the mod updater's config copies, which may hold secrets.`);
     if (!this.allowsJarsAndArchives) {
       throw new Error("compress_files is off: it creates archives. Set PEBBLEHOST_ALLOW_JARS_AND_ARCHIVES=true to allow it.");
