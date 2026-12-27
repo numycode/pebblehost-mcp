@@ -432,6 +432,26 @@ test("builds with a bad hash, no digest, another mod id, or an unmet loader vers
 
 // Applying
 
+test("a commit code at the end of a version doesn't hide a later build, and downgrades stay refused", async () => {
+  const offer = async (from: string, to: string) => {
+    files.delete("mods/grimac.jar");
+    put("mods/grimac.jar", jar("grimac", from));
+    start();
+    modrinth = [
+      { project: "grimac", id: "g1", version: from, date: "2026-12-26T17:37:00Z", bytes: jar("grimac", from) },
+      { project: "grimac", id: "g2", version: to, date: "2026-12-27T02:13:00Z", bytes: jar("grimac", to) },
+    ];
+    const dry = (await updater().update("5f1680e2", ["grimac"])) as Record<string, any>;
+    return dry.changes?.[0]?.to ?? JSON.stringify(dry);
+  };
+  for (const [from, to] of [["2.3.75-75ee45e", "2.3.74-3608526"], ["2.3.75", "2.3.75-3608526"], ["2.3.75+ci-75ee45e", "2.3.75-3608526"], ["2.3.75-beta.2", "2.3.75-beta.1"]]) {
+    assert.match(await offer(from, to), /is not newer/, `${from} -> ${to}`);
+  }
+  assert.equal(await offer("2.3.75-75ee45e+a", "2.3.75-3608526+b"), "2.3.75-3608526+b");
+  assert.equal(await offer("2.3.75-75ee45e", "2.3.75-3608526"), "2.3.75-3608526");
+  assert.match((await apply(updater(), ["grimac"])).result, /^Updated/);
+});
+
 test("an update swaps the jars with the server stopped and keeps the old jars, configs, and data", async () => {
   const result = await apply();
   assert.match(result.result, /^Updated/);
