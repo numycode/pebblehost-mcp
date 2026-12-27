@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { compareModVersions, isMajorChange, isSemver, readMod, resolveMods, type Builtins, type FabricMod } from "./fabric.js";
 import { isProtectedPath, isSecretPath, MOD_ARCHIVE_DIR, redactSecrets } from "./guard.js";
+import { newRisks, scanJar } from "./mod-scan.js";
 import { cleanConsoleLine, entryKind, type FileAttributes, type PebbleHostClient } from "./pebblehost.js";
 import { fetchAllowed, MAX_JAR_BYTES, onlinePlayers, SOURCE_HOSTS, type Fetch } from "./plugin-updater.js";
 
@@ -60,6 +61,8 @@ export interface Change {
   github: boolean;
   /** The page it comes from, shown before approval and part of the plan. */
   source: string;
+  /** Risky abilities the installed build doesn't have (src/mod-scan.ts). */
+  risks: string[];
   /** Names a config file of this mod may start with. */
   configNames: string[];
 }
@@ -259,10 +262,11 @@ export class ModUpdater {
   }
 
   /** The newest build that downloads, matches its hash and mod id, is newer, and runs on this server. */
-  private async candidate(jar: Installed, env: Environment): Promise<{ change?: Change; skipped: string[] }> {
+  private async candidate(server: string, jar: Installed, env: Environment): Promise<{ change?: Change; skipped: string[] }> {
     const skipped: string[] = [];
     const source = jar.source!;
     const old = jar.mod!;
+    let malware: string | undefined;
     for (const build of (await this.builds(jar, env)).slice(0, MAX_CANDIDATES_TRIED)) {
       const skip = (why: string) => skipped.push(`${build.version}: ${why}`);
       try {
@@ -274,6 +278,12 @@ export class ModUpdater {
         if (digest(build.hash.type, bytes) !== build.hash.value) {
           skip(`the download does not match its published ${build.hash.type}`);
           continue;
+        }
+        const scan = scanJar(bytes);
+        if (scan.malware.size) {
+          // Not even an older build: whoever published this one may have changed those too.
+          malware = `${build.version} LOOKS LIKE MALWARE, so no build of this mod is offered: ${[...scan.malware].slice(0, 3).join("; ")}. Tell the user, and don't install it by hand.`;
+          break;
         }
         const mod = readMod(bytes);
         if (mod.id !== old.id) skip(`its mod id is ${mod.id}, not ${old.id}`);
@@ -287,7 +297,8 @@ export class ModUpdater {
           if (errors.length) skip(errors.join("; "));
           else {
             const slug = source.type === "modrinth" ? source.slug : source.repo.split("/")[1];
-            const change = { id: old.id, oldFile: jar.file, newFile: build.file, oldVersion: old.version, newVersion: mod.version, bytes, mod, build };
+            const risks = newRisks(scanJar(await this.client.modsDownload(server, `mods/${jar.file}`, MAX_JAR_BYTES)), scan);
+            const change = { id: old.id, oldFile: jar.file, newFile: build.file, oldVersion: old.version, newVersion: mod.version, bytes, mod, build, risks };
             return { change: { ...change, major: isMajorChange(old.version, mod.version), github: source.type === "github", source: source.type === "github" ? `https://github.com/${source.repo}` : `https://modrinth.com/mod/${source.slug} (project ${source.projectId})`, configNames: [old.id, slug] }, skipped };
           }
         }
@@ -295,6 +306,7 @@ export class ModUpdater {
         skip((err as Error).message);
       }
     }
+    if (malware) throw new Error(malware);
     return { skipped };
   }
 
@@ -312,7 +324,7 @@ export class ModUpdater {
     for (const jar of jars) {
       if (!jar.source || (ids && !ids.includes(jar.mod!.id))) continue;
       try {
-        const { change, skipped } = await this.candidate(jar, env);
+        const { change, skipped } = await this.candidate(server, jar, env);
         if (change) changes.push(change);
         if (skipped.length) notes[jar.mod!.id] = skipped;
       } catch (err) {
@@ -342,6 +354,7 @@ export class ModUpdater {
       age_hours: hours,
       major: c.major,
       warnings,
+      malware_scan: c.risks.length ? c.risks : "nothing suspicious that the installed build doesn't have; no proof that it is safe",
       changelog: c.build.changelog.length > 1500 ? `${c.build.changelog.slice(0, 1500)}… (cut)` : c.build.changelog,
     };
   }

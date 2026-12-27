@@ -209,6 +209,8 @@ Only with `PEBBLEHOST_ENABLE_MOD_UPDATER=true`. It updates the jars in `mods/` o
 
 **Candidates.** Fabric builds for the server's Minecraft version, pre-releases included, newer than installed, with a matching published hash, whose Minecraft, Loader, and Java requirements this server meets. Builds under 72 hours old get a warning instead of being held back.
 
+**Malware check.** Every new build is read as data, bundled jars included, and never run. A build with traces of known Minecraft malware (fractureiser, SkyRage, or fractureiser's way of hiding text) is refused, and so is every other build of that mod. The dry run's `malware_scan` also lists risky abilities that the installed build doesn't have, such as running programs, loading code or native libraries, or contacting a bare IP address. Those are warnings, since honest mods do these things too. New or well hidden malware can pass, and the jars already installed aren't judged, so a clean result is no proof.
+
 **Dry run, then apply.** Call `mod_update_all` or `mod_update` without `plan` to see exactly which jars change. The whole set is checked with each `fabric.mod.json`'s `depends`, `breaks`, and `conflicts`, bundled jars included; a set that doesn't resolve is refused. Calling again with the returned `plan` applies exactly that set:
 
 1. The server must be running with 0 players. Before a major update or any own-mod update, a backup is taken and awaited.

@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { compareModVersions, matches, readMod, resolveMods } from "../src/fabric.js";
 import { ModUpdater, readFabricLog } from "../src/mod-updater.js";
+import { newRisks, scanJar } from "../src/mod-scan.js";
 import { loadConfig, PebbleHostClient } from "../src/pebblehost.js";
 import { createMcpServer } from "../src/server.js";
 import { zipOf } from "./zip.js";
@@ -304,6 +305,72 @@ test("a set is checked across depends, breaks, conflicts, duplicates, and bundle
 test("the mod list is read from Fabric's log, bundled entries included", () => {
   const log = readFabricLog("[1] [main/INFO]: Loading Minecraft 26.4 with Fabric Loader 0.20.1\n[1] [main/INFO]: Loading 3 mods:\n\t- aa 1.0\n\t   |-- bb 2.0\n\t    \\-- cc 3.0\n[1] [main/INFO]: <x> \t- dd 4\n");
   assert.deepEqual([log.minecraft, log.loader, [...log.mods]], ["26.4", "0.20.1", [["aa", "1.0"], ["bb", "2.0"], ["cc", "3.0"]]]);
+});
+
+// Malware check
+
+/** A class file with these text constants, called methods ("owner.name"), and raw bytes after them. */
+function classFile(texts: string[], calls: string[] = [], code = Buffer.alloc(0)): Buffer {
+  const u2 = (n: number) => Buffer.from([n >> 8, n & 255]);
+  const pool: Buffer[] = [];
+  const add = (tag: number, ...rest: Buffer[]) => pool.push(Buffer.concat([Buffer.from([tag]), ...rest]));
+  const utf8 = (s: string) => add(1, u2(Buffer.byteLength(s)), Buffer.from(s));
+  texts.forEach(utf8);
+  for (const call of calls) {
+    const dot = call.lastIndexOf(".");
+    const owner = add(7, u2(utf8(call.slice(0, dot))));
+    const nameAndType = add(12, u2(utf8(call.slice(dot + 1))), u2(utf8("()V")));
+    add(10, u2(owner), u2(nameAndType));
+  }
+  return Buffer.concat([Buffer.from("cafebabe00000041", "hex"), u2(pool.length + 1), ...pool, code]);
+}
+/** new byte[] { ... } as javac compiles it. */
+const byteArray = (s: string) => Buffer.concat([...Buffer.from(s)].map((c, i) => Buffer.from([0x59, ...(i < 6 ? [3 + i] : [0x10, i]), 0x10, c, 0x54])));
+const hiddenLoader = classFile([], [], byteArray("java.net.URLClassLoader"));
+
+test("known malware is recognised, also in bundled jars and files that pretend to be something else", () => {
+  const found = (files: Record<string, Buffer>) => [...scanJar(zipOf(files)).malware].join();
+  assert.match(found({ "A.class": hiddenLoader }), /A\.class hides "java\.net\.URLClassLoader"/);
+  assert.match(found({ "x.jar": zipOf({ "y.jar": zipOf({ "A.class": hiddenLoader }) }) }), /x\.jar!\/y\.jar!\/A\.class/);
+  assert.match(found({ "icon.png": hiddenLoader }), /icon\.png hides/);
+  assert.match(found({ "A.class": classFile(["http://files-8ie.pages.dev/ip"]) }), /trace of known malware/);
+  assert.match(found({ "dev/neko/nekoclient/Client.class": classFile([]) }), /named like known malware/);
+  assert.equal(found({ "A.class": classFile(["java/net/URLClassLoader", "http://example.com"], [], byteArray("just some bytes")) }), "");
+});
+
+test("only risky abilities that the installed build lacks are reported", () => {
+  const scan = (files: Record<string, Buffer | string>) => scanJar(zipOf(files));
+  const exec = classFile([], ["java/lang/Runtime.exec"]);
+  const plain = scan({ "A.class": classFile(["hello"], ["java/lang/String.length"]) });
+  assert.deepEqual([...plain.risks], []);
+  assert.deepEqual(newRisks(plain, scan({ "A.class": exec })), ["NEW: it runs other programs: A.class"]);
+  assert.deepEqual(newRisks(scan({ "lib-1.0.jar": zipOf({ "A.class": exec }) }), scan({ "lib-1.1.jar": zipOf({ "A.class": exec }) })), [], "a bundled library's version doesn't matter");
+  assert.match(newRisks(scan({ "A.class": exec }), scan({ "A.class": exec, "B.class": exec })).join(), /^in new places, it runs other programs: B\.class$/);
+  const risky: Array<[Record<string, Buffer | string>, RegExp]> = [
+    [{ "A.class": classFile([], ["a/Loader.defineClass"]) }, /loads code/],
+    [{ "A.class": classFile([], ["java/lang/System.loadLibrary"]) }, /native code/],
+    [{ "A.class": classFile(["java.lang.ProcessBuilder"]) }, /as text/],
+    [{ "A.class": classFile(["http://203.0.113.5:8080/x"]) }, /bare IP/],
+    [{ "A.class": classFile(["https://discord.com/api/webhooks/123/abc"]) }, /chat or paste/],
+    [{ "data.bin": classFile([]) }, /another type/],
+    [{ "a.dll": "MZ" }, /native libraries/],
+    [{ "A.class": "not a class" }, /can't be read/],
+    [{ "x.jar": Buffer.concat([Buffer.from("junk"), zipOf({ "A.class": exec })]) }, /can't be read/],
+    [{ "A.class": classFile(["cut"]).subarray(0, 12) }, /can't be read/],
+  ];
+  const lying = zipOf({ "A.class": exec });
+  lying.writeUInt32LE(0, lying.indexOf("PK\x01\x02") + 24);
+  assert.match(newRisks(plain, scanJar(lying)).join(), /can't be read/, "an entry that claims to be empty");
+  for (const [files, what] of risky) assert.match(newRisks(plain, scan(files)).join(), what);
+});
+
+test("an update that looks like malware is refused with every other build of the mod; new risks show in the dry run", async () => {
+  modrinth.push({ project: "fabric-api", id: "api3", version: "0.3.0", date: "2026-12-20T00:00:00Z", bytes: jar("fabric-api", "0.3.0", {}, { "bad.jar": zipOf({ "A.class": hiddenLoader }) }) });
+  const extra = { "A.class": classFile([], ["java/lang/ProcessBuilder.start"]) };
+  releases = [{ tag: "v1.3.0", bytes: zipOf({ "fabric.mod.json": JSON.stringify({ schemaVersion: 1, id: "exchangelife", version: "1.3.0" }), ...extra }) }];
+  const dry = (await updater().update("5f1680e2")) as Record<string, any>;
+  assert.match(dry.errors["fabric-api"], /0\.3\.0 LOOKS LIKE MALWARE, so no build of this mod is offered/);
+  assert.deepEqual(dry.changes.map((c: any) => [c.mod, c.malware_scan]), [["exchangelife", ["NEW: it runs other programs: A.class"]]]);
 });
 
 // Finding and planning
