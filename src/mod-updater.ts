@@ -22,12 +22,12 @@ const MAX_CONFIG_FILES = 200;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const MAX_CANDIDATES_TRIED = 5;
 const DONE = /Done \([\d.,]+s\)!/;
-/** A commit code that ends a version, as in Grim's 2.3.75-75ee45e. */
-const COMMIT = /-[0-9a-f]{7,40}(?=\+|$)/;
+/** A commit code that ends a version, as in Grim's 2.3.75-75ee45e; not one in the build metadata after a "+". */
+const COMMIT = /^([^+]*)-[0-9a-f]{7,40}(?=\+|$)/;
 
 /** Commit codes say nothing about order, so with byDate (builds known to be published later) they don't count. */
 function isLower(next: string, old: string, byDate: boolean): boolean {
-  if (byDate && COMMIT.test(next) && COMMIT.test(old)) return compareModVersions(next.replace(COMMIT, ""), old.replace(COMMIT, "")) < 0;
+  if (byDate && COMMIT.test(next) && COMMIT.test(old)) return compareModVersions(next.replace(COMMIT, "$1"), old.replace(COMMIT, "$1")) < 0;
   return compareModVersions(next, old) < 0;
 }
 

@@ -444,9 +444,10 @@ test("a commit code at the end of a version doesn't hide a later build, and down
     const dry = (await updater().update("5f1680e2", ["grimac"])) as Record<string, any>;
     return dry.changes?.[0]?.to ?? JSON.stringify(dry);
   };
-  for (const [from, to] of [["2.3.75-75ee45e", "2.3.74-3608526"], ["2.3.75", "2.3.75-3608526"], ["2.3.75-beta.2", "2.3.75-beta.1"]]) {
+  for (const [from, to] of [["2.3.75-75ee45e", "2.3.74-3608526"], ["2.3.75", "2.3.75-3608526"], ["2.3.75+ci-75ee45e", "2.3.75-3608526"], ["2.3.75-beta.2", "2.3.75-beta.1"]]) {
     assert.match(await offer(from, to), /is not newer/, `${from} -> ${to}`);
   }
+  assert.equal(await offer("2.3.75-75ee45e+a", "2.3.75-3608526+b"), "2.3.75-3608526+b");
   assert.equal(await offer("2.3.75-75ee45e", "2.3.75-3608526"), "2.3.75-3608526");
   assert.match((await apply(updater(), ["grimac"])).result, /^Updated/);
 });
